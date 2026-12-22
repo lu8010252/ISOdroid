@@ -395,10 +395,10 @@ fn iso_boot_image(file: &mut File) -> Option<(Vec<u8>, u32)> {
             Some(entry) => entry,
             None => continue,
         };
-        // The image itself, its length is counted in blocks of 512
+        // The image itself. Its length is counted in blocks of 512
         // bytes, its place in the file is counted in sectors of 2048.
-        let blocks = u16::from_le_bytes([entry[8], entry[9]]) as usize;
-        let start = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        let blocks = u16::from_le_bytes([entry[6], entry[7]]) as usize;
+        let start = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
         let len = std::cmp::min(blocks * 512, 64 * 1024).max(512);
         let mut image = vec![0u8; len];
         file.seek(SeekFrom::Start(u64::from(start) * ISO_SECTOR)).ok()?;
