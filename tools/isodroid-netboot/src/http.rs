@@ -359,6 +359,10 @@ const ISO_SECTOR: u64 = 2048;
 /// Every step that can fail gives None, a file that is not an ISO is
 /// served the way it is.
 fn iso_boot_image(file: &mut File) -> Option<(Vec<u8>, u32)> {
+    // A file that has a boot sector of its own is left alone.
+    if iso_has_boot_sector(file) {
+        return None;
+    }
     // The primary volume descriptor of the image.
     let mut volume = vec![0u8; ISO_SECTOR as usize];
     file.seek(SeekFrom::Start(ISO_VOLUME_OFFSET)).ok()?;
@@ -406,6 +410,21 @@ fn iso_boot_image(file: &mut File) -> Option<(Vec<u8>, u32)> {
         return Some((image, start));
     }
     None
+}
+
+/// Tells whether the file starts with a boot sector of its own.
+///
+/// A disk image has one and a BIOS finds it right away. A plain ISO
+/// does not: the first sectors of the file are empty.
+fn iso_has_boot_sector(file: &mut File) -> bool {
+    let mut sector = [0u8; 512];
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    if file.read_exact(&mut sector).is_err() {
+        return false;
+    }
+    sector[510] == 0x55 && sector[511] == 0xaa
 }
 
 /// Finds the boot entry of an El Torito boot catalog.
