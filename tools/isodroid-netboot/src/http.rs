@@ -68,7 +68,7 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
     let mut last_flush: Option<Instant> = None;
     // The boot image of an ISO does not change while the connection is
     // up, it is read once and kept.
-    let mut iso_cache: Option<(String, Option<Vec<u8>>)> = None;
+    let mut iso_cache: Option<(String, Option<(Vec<u8>, u32)>)> = None;
     let started = Instant::now();
     // One buffer for the whole connection. It was allocated again for
     // every request, that is 64 kilobytes of fresh memory per block of
@@ -161,7 +161,7 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
         // image of the El Torito record is copied over that empty start,
         // that is what turns the ISO into something a BIOS can boot.
         let patch = if path.to_ascii_lowercase().ends_with(".iso") {
-            let image = match &iso_cache {
+            let found = match &iso_cache {
                 Some((cached, image)) if cached == path => image.clone(),
                 _ => {
                     let image = iso_boot_image(&mut file);
@@ -176,7 +176,7 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
                     image
                 }
             };
-            image
+            found.map(|(bytes, _start)| bytes)
         } else {
             None
         };
