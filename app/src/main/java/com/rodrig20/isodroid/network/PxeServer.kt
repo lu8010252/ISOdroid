@@ -9,6 +9,7 @@ import com.rodrig20.isodroid.utils.getDisplayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -56,6 +57,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
          * the wimboot map in the served folder.
          */
         private val RESERVED = setOf("boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map")
+        /** A BCD store is tens of KiB; anything bigger is not one. */
+        private const val MAX_BCD_BYTES = 1024L * 1024
     }
 
     /** Private folder holding user-imported boot files, persisted across restarts. */
@@ -301,12 +304,18 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val entries = httpEntries(cfg)
         val peFiles = scanPeFiles(cfg, entries)
         val linuxFiles = scanLinuxFiles(cfg, entries, peFiles.keys)
+        // A BCD pointing outside wimboot's virtual directories (HotPE:
+        // \HotPE\kernel.wim) is rewritten to a standard path and
+        // served as a plain file; the map then has no BCD line for it.
+        val patchedBcd = patchBcds(cfg, entries, peFiles, www)
         val mapTmp = File(www, "wimboot.map.tmp")
         mapTmp.writeText(buildString {
             for ((index, pe) in peFiles) {
                 val iso = entries[index].name
                 append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
-                pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
+                if (index !in patchedBcd) {
+                    pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
+                }
                 pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
             }
             // Linux images share the pe<index>/ virtual namespace and
@@ -343,10 +352,50 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
         val baseUrl = "http://$ip:${cfg.httpPort}"
-        val script = buildScript(cfg, baseUrl, entries, peFiles, linuxFiles)
+        val script = buildScript(cfg, baseUrl, entries, peFiles, linuxFiles, patchedBcd)
         File(www, "autoexec.ipxe").writeText(script)
         File(www, "boot.ipxe").writeText(script)
         return www
+    }
+
+    /**
+     * Rewrites each PE entry's BCD when its ramdisk path lies outside
+     * wimboot's virtual directories, writing the patched copy into
+     * [www] as pe<index>-bcd. Returns the indexes that were patched;
+     * every other entry keeps serving its original BCD from the ISO.
+     */
+    private fun patchBcds(
+        cfg: PxeConfig,
+        entries: List<BootFile>,
+        peFiles: Map<Int, Iso9660.PeFiles>,
+        www: File
+    ): Set<Int> {
+        val patched = mutableSetOf<Int>()
+        for ((index, pe) in peFiles) {
+            val bcd = pe.bcd ?: continue
+            if (bcd.length !in 1..MAX_BCD_BYTES) continue
+            if (entries.any { it.name == "pe$index-bcd" }) continue
+            val file = entryFile(cfg, entries[index]) ?: continue
+            try {
+                val bytes = ByteArray(bcd.length.toInt())
+                RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(bcd.offset)
+                    raf.readFully(bytes)
+                }
+                val result = BcdPatch.patch(
+                    bytes, setOf("boot.wim", pe.wimName)
+                ) ?: continue
+                File(www, "pe$index-bcd").writeBytes(result.bytes)
+                patched.add(index)
+                IsoLog.i(
+                    "pxe: ${entries[index].name} BCD patched for wimboot: " +
+                        result.changes.joinToString(", ")
+                )
+            } catch (e: Exception) {
+                IsoLog.w("pxe: BCD patch failed for ${entries[index].name} -> ${e.message}")
+            }
+        }
+        return patched
     }
 
     /**
@@ -434,7 +483,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         baseUrl: String,
         entries: List<BootFile>,
         peFiles: Map<Int, Iso9660.PeFiles>,
-        linuxFiles: Map<Int, Iso9660.LinuxFiles>
+        linuxFiles: Map<Int, Iso9660.LinuxFiles>,
+        patchedBcd: Set<Int> = emptySet()
     ): String {
         var raw = cfg.script.ifBlank { PxeConfig.DEFAULT_SCRIPT }
             .replace(PxeConfig.SERVER_PLACEHOLDER, baseUrl)
@@ -484,8 +534,15 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 val fallback = value + "_sanboot"
                 handlers.append("kernel \${base-url}/wimboot || goto ").append(fallback).append("\n")
                 if (pe.bcd != null) {
-                    handlers.append("initrd \${base-url}/pe").append(index)
-                        .append("/BCD BCD || goto ").append(fallback).append("\n")
+                    // A patched BCD is a plain file in the served
+                    // folder; the original is a range inside the ISO.
+                    val bcdUrl = if (index in patchedBcd) {
+                        "\${base-url}/pe$index-bcd"
+                    } else {
+                        "\${base-url}/pe$index/BCD"
+                    }
+                    handlers.append("initrd ").append(bcdUrl)
+                        .append(" BCD || goto ").append(fallback).append("\n")
                 }
                 if (pe.bootSdi != null) {
                     handlers.append("initrd \${base-url}/pe").append(index)
