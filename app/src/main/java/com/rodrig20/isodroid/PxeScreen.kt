@@ -513,7 +513,7 @@ fun PxeScreen(rootManager: RootManager) {
                         iscsiRunning -> server.localAddress(currentConfig()) +
                             " · " + PxeServer.ISCSI_TARGET + " · " +
                             iscsiSelectedCount + " " + tr("shared")
-                        else -> iscsiSelectedCount.toString() + " " + tr("selected for iSCSI") +
+                        else -> iscsiSelectedCount + " " + tr("selected for iSCSI") +
                             " · " + tr("Share ISOs as CD drives, no PXE needed")
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -566,15 +566,19 @@ fun PxeScreen(rootManager: RootManager) {
                 clients.take(8).forEach { client ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
+                            // Title is the MAC when known, else the IP;
+                            // the detail line must not repeat whichever
+                            // one the title already shows.
+                            val title = client.mac?.takeIf { it.isNotBlank() }
+                                ?: client.ip?.takeIf { it.isNotBlank() }
+                                ?: "—"
                             Text(
-                                client.mac?.takeIf { it.isNotBlank() }
-                                    ?: client.ip?.takeIf { it.isNotBlank() }
-                                    ?: "—",
+                                title,
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1
                             )
                             val detail = listOfNotNull(
-                                client.ip?.takeIf { it.isNotBlank() && it != client.mac },
+                                client.ip?.takeIf { it.isNotBlank() && it != title },
                                 client.activity.takeIf { it.isNotBlank() }
                             ).joinToString(" · ")
                             if (detail.isNotEmpty()) {

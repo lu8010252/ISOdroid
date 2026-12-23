@@ -540,6 +540,26 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         }
         // Join MAC-only (DHCP) and IP-only (TFTP/TCP) sightings of the
         // same computer through the ARP table.
+        fun absorb(same: ClientBuilder, b: ClientBuilder) {
+            if (same.mac.isEmpty()) same.mac = b.mac
+            if (same.ip.isEmpty()) same.ip = b.ip
+            if (same.arch.isEmpty()) same.arch = b.arch
+            if (same.bootFile.isEmpty()) same.bootFile = b.bootFile
+            if (same.downloadFile.isEmpty()) {
+                same.downloadFile = b.downloadFile
+                same.downloadMBps = b.downloadMBps
+            }
+            if (same.iscsiInitiator.isEmpty()) {
+                same.iscsiInitiator = b.iscsiInitiator
+                same.iscsiLuns = b.iscsiLuns
+            }
+            same.iscsiConnected = same.iscsiConnected || b.iscsiConnected
+            same.httpConnected = same.httpConnected || b.httpConnected
+            if (b.seq > same.seq) {
+                same.seq = b.seq
+                if (b.lastEvent.isNotEmpty()) same.lastEvent = b.lastEvent
+            }
+        }
         val merged = mutableListOf<ClientBuilder>()
         for (b in builders) {
             if (b.mac.isEmpty() && b.ip.isNotEmpty()) {
@@ -549,34 +569,29 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 arp.entries.firstOrNull { it.value == b.mac }
                     ?.let { b.ip = it.key }
             }
-            val same = merged.firstOrNull {
+            // A sighting can bridge two earlier records (one matched
+            // by MAC, one by IP); merge all of them into one row so
+            // the list and its count stay one-per-computer.
+            val matches = merged.filter {
                 (b.mac.isNotEmpty() && it.mac == b.mac) ||
                     (b.ip.isNotEmpty() && it.ip == b.ip)
             }
-            if (same == null) {
+            if (matches.isEmpty()) {
                 merged.add(b)
             } else {
-                if (same.mac.isEmpty()) same.mac = b.mac
-                if (same.ip.isEmpty()) same.ip = b.ip
-                if (same.arch.isEmpty()) same.arch = b.arch
-                if (same.bootFile.isEmpty()) same.bootFile = b.bootFile
-                if (same.downloadFile.isEmpty()) {
-                    same.downloadFile = b.downloadFile
-                    same.downloadMBps = b.downloadMBps
-                }
-                if (same.iscsiInitiator.isEmpty()) {
-                    same.iscsiInitiator = b.iscsiInitiator
-                    same.iscsiLuns = b.iscsiLuns
-                }
-                same.iscsiConnected = same.iscsiConnected || b.iscsiConnected
-                same.httpConnected = same.httpConnected || b.httpConnected
-                if (b.seq > same.seq) {
-                    same.seq = b.seq
-                    if (b.lastEvent.isNotEmpty()) same.lastEvent = b.lastEvent
+                val same = matches.first()
+                absorb(same, b)
+                for (other in matches.drop(1)) {
+                    absorb(same, other)
+                    merged.remove(other)
                 }
             }
         }
-        return merged.sortedByDescending { it.seq }.map { it.toInfo() }
+        // An identity-less placeholder (HTTP before any client was
+        // known) is not a computer; drop it once real clients exist.
+        val identified = merged.filter { it.mac.isNotEmpty() || it.ip.isNotEmpty() }
+        return (identified.ifEmpty { merged })
+            .sortedByDescending { it.seq }.map { it.toInfo() }
     }
 
     // ---- Wake-on-LAN and remembered MACs ----
