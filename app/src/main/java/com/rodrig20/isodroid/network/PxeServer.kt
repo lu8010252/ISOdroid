@@ -698,6 +698,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     }
                     handlers.append("sleep 3\n")
                 }
+                // wimboot extracts a CPIO archive iPXE builds from the
+                // initrd arguments: UEFI takes the virtual name from
+                // --name, BIOS from the trailing argument. Both are
+                // given (the documented redundant form); --name alone
+                // leaves BIOS with no CPIO and wimboot dies with
+                // "Bad CPIO magic".
                 handlers.append("kernel \${base-url}/wimboot || goto ").append(fallback).append("\n")
                 if (pe.bcd != null) {
                     // A patched BCD is a plain file in the served
@@ -708,21 +714,22 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                         "\${base-url}/pe$index/BCD"
                     }
                     handlers.append("initrd --name BCD ").append(bcdUrl)
-                        .append(" || goto ").append(fallback).append("\n")
+                        .append(" BCD || goto ").append(fallback).append("\n")
                 }
                 if (pe.bootSdi != null) {
                     handlers.append("initrd --name boot.sdi \${base-url}/pe").append(index)
-                        .append("/boot.sdi || goto ").append(fallback).append("\n")
+                        .append("/boot.sdi boot.sdi || goto ").append(fallback).append("\n")
                 }
                 handlers.append("initrd --name boot.wim \${base-url}/pe").append(index)
-                    .append("/boot.wim || goto ").append(fallback).append("\n")
+                    .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
                 // A custom PE names its WIM differently (HotPE:
                 // kernel.wim) and its BCD points at that name, so the
                 // same file is injected under both names.
                 if (pe.wimName != "boot.wim") {
                     handlers.append("initrd --name ").append(pe.wimName)
                         .append(" \${base-url}/pe").append(index)
-                        .append("/boot.wim || goto ").append(fallback).append("\n")
+                        .append("/boot.wim ").append(pe.wimName)
+                        .append(" || goto ").append(fallback).append("\n")
                 }
                 // Custom PE images strip the boot manager from the WIM
                 // (\Windows\Boot\PXE\bootmgr.exe for BIOS,
@@ -743,7 +750,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 handlers.append("iseq \${platform} efi && goto ")
                     .append(value).append("_efi ||\n")
                 if (hasBiosBootmgr) {
-                    handlers.append("initrd --name bootmgr.exe \${base-url}/bootmgr.exe")
+                    handlers.append("initrd --name bootmgr.exe \${base-url}/bootmgr.exe bootmgr.exe")
                         .append(" || goto ").append(fallback).append("\n")
                 } else {
                     handlers.append("echo ").append(
@@ -760,7 +767,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 handlers.append("goto ").append(value).append("_wimboot\n")
                 handlers.append(":").append(value).append("_efi\n")
                 if (hasEfiBootmgr) {
-                    handlers.append("initrd --name bootmgfw.efi \${base-url}/bootmgfw.efi")
+                    handlers.append("initrd --name bootmgfw.efi \${base-url}/bootmgfw.efi bootmgfw.efi")
                         .append(" || goto ").append(fallback).append("\n")
                 } else {
                     handlers.append("echo ").append(
