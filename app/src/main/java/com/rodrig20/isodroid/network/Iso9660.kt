@@ -30,7 +30,11 @@ object Iso9660 {
         val bootSdi: Extent?,
         /** Original WIM file name, lowercased: boot.wim, or a custom
          *  name like HotPE's kernel.wim that the BCD points at. */
-        val wimName: String = "boot.wim"
+        val wimName: String = "boot.wim",
+        /** Root bootmgr of the ISO, when present. Custom PE images
+         *  strip \Windows\Boot\PXE\bootmgr.exe from the WIM, so
+         *  wimboot needs bootmgr supplied as its own file. */
+        val bootmgr: Extent? = null
     )
 
     /** Which live-boot family a Linux ISO belongs to. */
@@ -91,13 +95,15 @@ object Iso9660 {
         val bcdPath = listOf("BOOT/BCD", "EFI/MICROSOFT/BOOT/BCD")
             .firstOrNull { files.containsKey(it) }
         val sdiPath = "BOOT/BOOT.SDI".takeIf { files.containsKey(it) }
-        val needed = listOfNotNull(wimPath, bcdPath, sdiPath)
+        val bootmgrPath = "BOOTMGR".takeIf { files.containsKey(it) }
+        val needed = listOfNotNull(wimPath, bcdPath, sdiPath, bootmgrPath)
         if (needed.any { it in multiExtent }) return null
         return PeFiles(
             bootWim = files.getValue(wimPath),
             bcd = bcdPath?.let { files[it] },
             bootSdi = sdiPath?.let { files[it] },
-            wimName = wimPath.substringAfterLast('/').lowercase()
+            wimName = wimPath.substringAfterLast('/').lowercase(),
+            bootmgr = bootmgrPath?.let { files[it] }
         )
     }
 

@@ -308,6 +308,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
                 pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
                 pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
+                pe.bootmgr?.let { append("pe$index/bootmgr.exe\t$iso\t${it.offset}\t${it.length}\n") }
             }
             // Linux images share the pe<index>/ virtual namespace and
             // the same map format, so the HTTP server needs no change:
@@ -497,6 +498,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     handlers.append("initrd \${base-url}/pe").append(index)
                         .append("/boot.wim ").append(pe.wimName)
                         .append(" || goto ").append(fallback).append("\n")
+                }
+                if (pe.bootmgr != null) {
+                    handlers.append("initrd \${base-url}/pe").append(index)
+                        .append("/bootmgr.exe bootmgr.exe || goto ").append(fallback).append("\n")
                 }
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
