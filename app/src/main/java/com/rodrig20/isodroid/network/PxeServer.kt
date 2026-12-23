@@ -108,8 +108,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
          * the wimboot map in the served folder.
          */
         private val RESERVED = setOf(
-            "boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map", "iscsi.map",
-            "isodroid-iscsi.cmd", "unattend.xml"
+            "boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map", "iscsi.map"
         )
 
         /** The iSCSI target port; the initiator's quick connect uses it. */
@@ -120,15 +119,6 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         /** A BCD store is tens of KiB; anything bigger is not one. */
         private const val MAX_BCD_BYTES = 1024L * 1024
 
-        /**
-         * BIOS drive the PE script hooks the iSCSI CD on. Not 0x80
-         * (the local disk the menu's exit entry boots) and not 0xe0
-         * (the CD drive the wimboot fallback sanboots the ISO on,
-         * which would then collide with the hook). The number only
-         * matters for INT 13h before Windows starts; the PE finds
-         * the drive through the iBFT and its SCSI device type.
-         */
-        private const val ISCSI_HOOK_DRIVE = "0x81"
 
         /** SharedPreferences file for the per-file iSCSI switches. */
         private const val ISCSI_PREFS = "isodroid_iscsi"
@@ -899,13 +889,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
      * PXE mode: the files shared as iSCSI LUNs while PXE runs, in
      * LUN order. Every ISO is auto-shared regardless of its
      * per-file switch, so whichever PE the user boots, its ISO is
-     * already a CD LUN and the menu script can sanhook it for the
-     * external tools without the user pre-selecting anything.
+     * already a CD LUN the user can quick-connect to from inside
+     * the PE without pre-selecting anything.
      * Writable .img disks are the exception: they are only shared
      * when switched on, in PXE mode too, because auto-exposing a
      * writable disk to the whole LAN (any machine could claim and
      * format it) needs the user's explicit per-file consent, and
-     * no PE needs an .img auto-mounted to find its tools.
+     * no PE needs an .img shared to find its tools.
      */
     fun pxeIscsiShareNames(cfg: PxeConfig = loadConfig()): List<String> {
         val selected = iscsiSharedNames()
@@ -1138,14 +1128,9 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         }
         // While PXE runs, every ISO is also an iSCSI CD-ROM,
         // auto-shared regardless of its per-file switch (the
-        // switches only govern standalone sharing): a PE booted
-        // with wimboot only has its WIM, so the external tool
-        // packages inside the ISO (HotPE's HotProgMods and friends)
-        // are missing from the desktop. The PE script hooks the ISO
-        // before wimboot starts and Windows takes the connection
-        // over through the iBFT, so the CD (and any switched-on
-        // .img disk, the initiator enumerates every LUN of the
-        // target) is already mounted on the desktop. Writable .img
+        // switches only govern standalone sharing), so the user can
+        // quick-connect from inside a PE to reach the files in the
+        // ISO beyond the WIM wimboot downloaded. Writable .img
         // disks stay switch-gated even here (see
         // pxeIscsiShareNames). The map tells the daemon which file
         // is which LUN, one line per LUN as
@@ -1153,8 +1138,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // written even when empty so a refresh cannot leave a stale
         // ISO mounted. LUNs are dense from zero, ISOs first and
         // .img disks after them, each group in menu order, matching
-        // pxeIscsiShareNames so the script's sanhook LUN always
-        // agrees with the map. An older daemon ignores the third
+        // pxeIscsiShareNames. An older daemon ignores the third
         // field and serves the type field as the filename, so this
         // map format needs the updated daemon for cd and disk LUNs
         // alike.
@@ -1190,129 +1174,6 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // The script may point at the phone's own HTTP server; resolve the
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
-        // Auto-mount fallback that does not rely on iBFT takeover:
-        // manual quick connect works on HotPE but the iBFT session
-        // stays "reconnecting" (the PE's iSCSI boot path is not the
-        // same as its initiator GUI), so wimboot also injects a
-        // startup script into X:\\Windows\\System32 and an
-        // unattend.xml whose RunSynchronous command launches it.
-        // The script waits for the network, starts the initiator
-        // service and quick-logins to the target - the same login
-        // the user would do by hand. If the PE shell never runs
-        // wpeinit/unattend, nothing changes and manual connect
-        // remains. The injected unattend.xml replaces any in the
-        // WIM's System32; PE images that depend on their own
-        // unattend for shell startup would lose it, which is why
-        // the command only starts our script asynchronously.
-        // After the login the script also loads the external tool
-        // packages, so the desktop arrives with tools ready instead
-        // of a CD the user still has to open by hand. HotPE loads
-        // every .HPM in the install disk's HotProgMods folder at PE
-        // startup, but our CD only appears after the login, long
-        // past that scan, so the script replays it with the official
-        // loaders: HPMLoadCLI takes a whole module directory
-        // (default method, /h hidden, /wait, /sort), the newer
-        // hpm_cli installs one .HPM per call, and as a last resort
-        // starting a .HPM uses the same file association as double
-        // clicking it in the module manager. The loader's location
-        // inside the WIM is not documented, so likely paths are
-        // probed and then X: is searched. No HotProgMods anywhere
-        // (other PEs) exits quietly. Everything is logged to
-        // X:\\isodroid-iscsi.log for diagnosis.
-        File(www, "isodroid-iscsi.cmd").writeText(
-            listOf(
-                "@echo off",
-                "setlocal EnableDelayedExpansion",
-                "rem ISOdroid: auto-connect the iSCSI CD and load its tools.",
-                "set LOG=X:\\isodroid-iscsi.log",
-                "echo [%date% %time%] start >> %LOG%",
-                "for /l %%i in (1,1,24) do (",
-                "  ping -n 1 -w 1000 $ip >nul && goto net_ok",
-                "  ping -n 3 127.0.0.1 >nul",
-                ")",
-                ":net_ok",
-                "net start msiscsi >nul 2>&1",
-                "iscsicli AddTargetPortal $ip $ISCSI_PORT >nul 2>&1",
-                "for /l %%i in (1,1,12) do (",
-                "  iscsicli QLoginTarget $ISCSI_TARGET >> %LOG% 2>&1 && goto logged_in",
-                "  ping -n 6 127.0.0.1 >nul",
-                ")",
-                "echo login failed, checking for an already mounted CD >> %LOG%",
-                ":logged_in",
-                "rem Wait for the CD drive letter, then load HotPE modules.",
-                "for /l %%i in (1,1,30) do (",
-                "  call :scan_mods && goto load_mods",
-                "  ping -n 3 127.0.0.1 >nul",
-                ")",
-                "echo no HotProgMods found on any drive >> %LOG%",
-                "exit /b 0",
-                ":load_mods",
-                "echo modules at %MODDIR% >> %LOG%",
-                "set LOADER=",
-                "for %%p in (\"X:\\Windows\\System32\\HPMLoadCLI.exe\" " +
-                    "\"X:\\Program Files\\HPMLoadCLI.exe\" \"X:\\HotPE\\HPMLoadCLI.exe\" " +
-                    "\"X:\\HPMLoadCLI.exe\") do if exist %%p set LOADER=%%~p",
-                "if not defined LOADER for /f \"delims=\" %%p in " +
-                    "('dir /s /b X:\\HPMLoadCLI.exe 2^>nul') do " +
-                    "if not defined LOADER set \"LOADER=%%p\"",
-                "if defined LOADER (",
-                "  echo HPMLoadCLI: %LOADER% >> %LOG%",
-                "  \"%LOADER%\" default \"%MODDIR%\" /h /wait /sort >> %LOG% 2>&1",
-                "  echo HPMLoadCLI exit !errorlevel! >> %LOG%",
-                "  goto done",
-                ")",
-                "for %%p in (\"X:\\Windows\\System32\\hpm_cli.exe\" " +
-                    "\"X:\\Program Files\\hpm_cli.exe\" \"X:\\HotPE\\hpm_cli.exe\" " +
-                    "\"X:\\hpm_cli.exe\") do if exist %%p set LOADER=%%~p",
-                "if not defined LOADER for /f \"delims=\" %%p in " +
-                    "('dir /s /b X:\\hpm_cli.exe 2^>nul') do " +
-                    "if not defined LOADER set \"LOADER=%%p\"",
-                "if defined LOADER (",
-                "  echo hpm_cli: %LOADER% >> %LOG%",
-                "  for %%f in (\"%MODDIR%\\*.HPM\") do " +
-                    "\"%LOADER%\" -i \"%%f\" --installpath " +
-                    "\"X:\\Program Files\\HotProgMods\" >> %LOG% 2>&1",
-                "  goto done",
-                ")",
-                "echo no loader found, starting .HPM files directly >> %LOG%",
-                "for %%f in (\"%MODDIR%\\*.HPM\") do (",
-                "  start \"\" \"%%f\"",
-                "  ping -n 3 127.0.0.1 >nul",
-                ")",
-                ":done",
-                "echo [%date% %time%] done >> %LOG%",
-                "copy /y %LOG% \"X:\\Users\\Default\\Desktop\\isodroid-iscsi.log\" >nul 2>&1",
-                "exit /b 0",
-                ":scan_mods",
-                "for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do " +
-                    "if exist %%d:\\HotProgMods\\*.HPM " +
-                    "(set MODDIR=%%d:\\HotProgMods& exit /b 0)",
-                "for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do " +
-                    "if exist %%d:\\HotPEModule\\*.HPM " +
-                    "(set MODDIR=%%d:\\HotPEModule& exit /b 0)",
-                "exit /b 1",
-                ""
-            ).joinToString("\r\n")
-        )
-        File(www, "unattend.xml").writeText(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
-            "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" " +
-            "xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n" +
-            "<settings pass=\"windowsPE\">\r\n" +
-            "<component name=\"Microsoft-Windows-Setup\" " +
-            "processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" " +
-            "language=\"neutral\" versionScope=\"nonSxS\">\r\n" +
-            "<RunSynchronous>\r\n" +
-            "<RunSynchronousCommand wcm:action=\"add\">\r\n" +
-            "<Order>1</Order>\r\n" +
-            "<Path>cmd /c start /min X:\\Windows\\System32\\isodroid-iscsi.cmd</Path>\r\n" +
-            "<Description>ISOdroid iSCSI auto-connect</Description>\r\n" +
-            "</RunSynchronousCommand>\r\n" +
-            "</RunSynchronous>\r\n" +
-            "</component>\r\n" +
-            "</settings>\r\n" +
-            "</unattend>\r\n"
-        )
         val baseUrl = "http://$ip:${cfg.httpPort}"
         val script = buildScript(
             cfg, baseUrl, entries, peFiles, linuxFiles, patchedBcd, ip, iscsiLuns
@@ -1500,30 +1361,23 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val pe = peFiles[index]
             if (pe != null) {
                 val fallback = value + "_sanboot"
-                // The tool packages of the PE live in the ISO, not in
-                // the WIM wimboot downloads. The script hooks the ISO
-                // as an iSCSI CD just before booting wimboot (below),
-                // so Windows takes it over through the iBFT and the
-                // drive is on the desktop already; the echo also
-                // carries the manual quick-connect details in case
-                // the hook or the takeover fails (a PE without the
-                // iSCSI initiator service, UEFI firmware without an
-                // ACPI table protocol to describe the drive with).
+                // The ISO is shared as an iSCSI CD LUN while PXE
+                // runs; echo the manual quick-connect details so the
+                // user can mount it from inside the PE when needed.
                 // No sleep: the WIM download gives time to read it.
                 val lun = iscsiLuns[index]
                 if (lun != null && phoneIp.isNotBlank()) {
                     if (chinese) {
-                        handlers.append("echo 本镜像将自动挂载为光驱（iSCSI LUN ").append(lun)
-                            .append("），进 PE 桌面即可用外置工具；")
-                            .append("若没挂上，在 PE 里打开 iSCSI 发起程序快速连接 ")
+                        handlers.append("echo 本镜像已共享为 iSCSI 光驱（LUN ").append(lun)
+                            .append("），需要时在 PE 里打开 iSCSI 发起程序快速连接 ")
                             .append(phoneIp)
                             .append("，连接目标 ").append(ISCSI_TARGET)
                             .append("。\n")
                     } else {
-                        handlers.append("echo This image is auto-mounted as a CD drive (iSCSI LUN ")
+                        handlers.append("echo This image is shared as an iSCSI CD drive (LUN ")
                             .append(lun)
-                            .append(") for the external tools; if it is missing in the PE, ")
-                            .append("open the iSCSI initiator and quick connect to ")
+                            .append("); if needed, open the iSCSI initiator in the PE ")
+                            .append("and quick connect to ")
                             .append(phoneIp)
                             .append(", target ").append(ISCSI_TARGET)
                             .append(".\n")
@@ -1553,17 +1407,6 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 }
                 handlers.append("initrd --name boot.wim \${base-url}/pe").append(index)
                     .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
-                if (lun != null && phoneIp.isNotBlank()) {
-                    // Injected into X:\Windows\System32 by wimboot:
-                    // unattend.xml launches the auto-connect script
-                    // when wpeinit processes it. Optional (|| true
-                    // via empty fallback): a failed fetch must not
-                    // stop the PE booting.
-                    handlers.append("initrd --name isodroid-iscsi.cmd \${base-url}/isodroid-iscsi.cmd")
-                        .append(" isodroid-iscsi.cmd ||\n")
-                    handlers.append("initrd --name unattend.xml \${base-url}/unattend.xml")
-                        .append(" unattend.xml ||\n")
-                }
                 // A custom PE names its WIM differently (HotPE:
                 // kernel.wim) and its BCD points at that name, so the
                 // same file is injected under both names.
@@ -1627,65 +1470,6 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     handlers.append("sleep 3\n")
                 }
                 handlers.append(":").append(value).append("_wimboot\n")
-                if (lun != null && phoneIp.isNotBlank()) {
-                    // Hook the ISO as an iSCSI CD after the downloads,
-                    // right before wimboot starts: the connection then
-                    // idles as little as possible, and a failed
-                    // download falls back to sanboot without a hook.
-                    // sanhook describes the drive (iBFT) unless told
-                    // not to, which is exactly what lets Windows take
-                    // the connection over; never add --no-describe.
-                    // The URI is RFC 4173:
-                    // iscsi:<server>:<protocol>:<port>:<LUN>:<target>
-                    // with the protocol field empty and the LUN in
-                    // hexadecimal, hence toString(16). A failed hook
-                    // (UEFI firmware that cannot describe SAN devices,
-                    // target unreachable) only echoes: wimboot still
-                    // boots and the user can quick-connect manually.
-                    // The sanunhook first clears a hook left by an
-                    // earlier menu choice in the same iPXE session, so
-                    // the iBFT cannot keep pointing at the wrong ISO.
-                    val uri = "iscsi:$phoneIp::$ISCSI_PORT:" +
-                        "${lun.toString(16)}:$ISCSI_TARGET"
-                    // keep-san makes iPXE retain/describe the SAN
-                    // connection for the OS taking over via iBFT.
-                    // Clearing the gateway in the iBFT avoids the
-                    // classic Windows iSCSI-boot stall/retry where
-                    // the PE tries to reach a same-subnet target via
-                    // the router before its network is fully up; all
-                    // HTTP downloads are already done at this point.
-                    // The initiator IQN matches the Windows PE
-                    // default recorded in the iBFT, so the takeover
-                    // login is the same initiator identity iPXE used.
-                    handlers.append("set keep-san 1\n")
-                    handlers.append("set initiator-iqn iqn.1991-05.com.microsoft:minwinpc\n")
-                    handlers.append("set netX/gateway 0.0.0.0 ||\n")
-                    handlers.append("sanunhook --drive ").append(ISCSI_HOOK_DRIVE)
-                        .append(" ||\n")
-                    handlers.append("sanhook --drive ").append(ISCSI_HOOK_DRIVE)
-                        .append(" ").append(uri)
-                        .append(" && echo ")
-                        .append(
-                            if (chinese) {
-                                "iSCSI 已挂载（LUN $lun），进 PE 桌面光驱里有外置工具。"
-                            } else {
-                                "iSCSI hooked (LUN $lun); the CD drive with the tools " +
-                                    "should be on the PE desktop."
-                            }
-                        )
-                        .append(" || echo ")
-                        .append(
-                            if (chinese) {
-                                "iSCSI 自动挂载失败，继续启动 PE；进桌面后手动快速连接 " +
-                                    "$phoneIp（目标 $ISCSI_TARGET，LUN $lun）。"
-                            } else {
-                                "iSCSI auto-mount failed, booting the PE anyway; " +
-                                    "quick connect to $phoneIp in the PE " +
-                                    "(target $ISCSI_TARGET, LUN $lun)."
-                            }
-                        )
-                        .append("\n")
-                }
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)
