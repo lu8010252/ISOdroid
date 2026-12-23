@@ -1204,21 +1204,95 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // WIM's System32; PE images that depend on their own
         // unattend for shell startup would lose it, which is why
         // the command only starts our script asynchronously.
+        // After the login the script also loads the external tool
+        // packages, so the desktop arrives with tools ready instead
+        // of a CD the user still has to open by hand. HotPE loads
+        // every .HPM in the install disk's HotProgMods folder at PE
+        // startup, but our CD only appears after the login, long
+        // past that scan, so the script replays it with the official
+        // loaders: HPMLoadCLI takes a whole module directory
+        // (default method, /h hidden, /wait, /sort), the newer
+        // hpm_cli installs one .HPM per call, and as a last resort
+        // starting a .HPM uses the same file association as double
+        // clicking it in the module manager. The loader's location
+        // inside the WIM is not documented, so likely paths are
+        // probed and then X: is searched. No HotProgMods anywhere
+        // (other PEs) exits quietly. Everything is logged to
+        // X:\\isodroid-iscsi.log for diagnosis.
         File(www, "isodroid-iscsi.cmd").writeText(
-            "@echo off\r\n" +
-            "rem ISOdroid: auto-connect the iSCSI CD with the external tools.\r\n" +
-            "for /l %%i in (1,1,24) do (\r\n" +
-            "  ping -n 1 -w 1000 $ip >nul && goto net_ok\r\n" +
-            "  ping -n 3 127.0.0.1 >nul\r\n" +
-            ")\r\n" +
-            ":net_ok\r\n" +
-            "net start msiscsi >nul 2>&1\r\n" +
-            "iscsicli AddTargetPortal $ip $ISCSI_PORT >nul 2>&1\r\n" +
-            "for /l %%i in (1,1,12) do (\r\n" +
-            "  iscsicli QLoginTarget $ISCSI_TARGET >nul 2>&1 && exit /b 0\r\n" +
-            "  ping -n 6 127.0.0.1 >nul\r\n" +
-            ")\r\n" +
-            "exit /b 1\r\n"
+            listOf(
+                "@echo off",
+                "setlocal EnableDelayedExpansion",
+                "rem ISOdroid: auto-connect the iSCSI CD and load its tools.",
+                "set LOG=X:\\isodroid-iscsi.log",
+                "echo [%date% %time%] start >> %LOG%",
+                "for /l %%i in (1,1,24) do (",
+                "  ping -n 1 -w 1000 $ip >nul && goto net_ok",
+                "  ping -n 3 127.0.0.1 >nul",
+                ")",
+                ":net_ok",
+                "net start msiscsi >nul 2>&1",
+                "iscsicli AddTargetPortal $ip $ISCSI_PORT >nul 2>&1",
+                "for /l %%i in (1,1,12) do (",
+                "  iscsicli QLoginTarget $ISCSI_TARGET >> %LOG% 2>&1 && goto logged_in",
+                "  ping -n 6 127.0.0.1 >nul",
+                ")",
+                "echo login failed, checking for an already mounted CD >> %LOG%",
+                ":logged_in",
+                "rem Wait for the CD drive letter, then load HotPE modules.",
+                "for /l %%i in (1,1,30) do (",
+                "  call :scan_mods && goto load_mods",
+                "  ping -n 3 127.0.0.1 >nul",
+                ")",
+                "echo no HotProgMods found on any drive >> %LOG%",
+                "exit /b 0",
+                ":load_mods",
+                "echo modules at %MODDIR% >> %LOG%",
+                "set LOADER=",
+                "for %%p in (\"X:\\Windows\\System32\\HPMLoadCLI.exe\" " +
+                    "\"X:\\Program Files\\HPMLoadCLI.exe\" \"X:\\HotPE\\HPMLoadCLI.exe\" " +
+                    "\"X:\\HPMLoadCLI.exe\") do if exist %%p set LOADER=%%~p",
+                "if not defined LOADER for /f \"delims=\" %%p in " +
+                    "('dir /s /b X:\\HPMLoadCLI.exe 2^>nul') do " +
+                    "if not defined LOADER set \"LOADER=%%p\"",
+                "if defined LOADER (",
+                "  echo HPMLoadCLI: %LOADER% >> %LOG%",
+                "  \"%LOADER%\" default \"%MODDIR%\" /h /wait /sort >> %LOG% 2>&1",
+                "  echo HPMLoadCLI exit !errorlevel! >> %LOG%",
+                "  goto done",
+                ")",
+                "for %%p in (\"X:\\Windows\\System32\\hpm_cli.exe\" " +
+                    "\"X:\\Program Files\\hpm_cli.exe\" \"X:\\HotPE\\hpm_cli.exe\" " +
+                    "\"X:\\hpm_cli.exe\") do if exist %%p set LOADER=%%~p",
+                "if not defined LOADER for /f \"delims=\" %%p in " +
+                    "('dir /s /b X:\\hpm_cli.exe 2^>nul') do " +
+                    "if not defined LOADER set \"LOADER=%%p\"",
+                "if defined LOADER (",
+                "  echo hpm_cli: %LOADER% >> %LOG%",
+                "  for %%f in (\"%MODDIR%\\*.HPM\") do " +
+                    "\"%LOADER%\" -i \"%%f\" --installpath " +
+                    "\"X:\\Program Files\\HotProgMods\" >> %LOG% 2>&1",
+                "  goto done",
+                ")",
+                "echo no loader found, starting .HPM files directly >> %LOG%",
+                "for %%f in (\"%MODDIR%\\*.HPM\") do (",
+                "  start \"\" \"%%f\"",
+                "  ping -n 3 127.0.0.1 >nul",
+                ")",
+                ":done",
+                "echo [%date% %time%] done >> %LOG%",
+                "copy /y %LOG% \"X:\\Users\\Default\\Desktop\\isodroid-iscsi.log\" >nul 2>&1",
+                "exit /b 0",
+                ":scan_mods",
+                "for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do " +
+                    "if exist %%d:\\HotProgMods\\*.HPM " +
+                    "(set MODDIR=%%d:\\HotProgMods& exit /b 0)",
+                "for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do " +
+                    "if exist %%d:\\HotPEModule\\*.HPM " +
+                    "(set MODDIR=%%d:\\HotPEModule& exit /b 0)",
+                "exit /b 1",
+                ""
+            ).joinToString("\r\n")
         )
         File(www, "unattend.xml").writeText(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
