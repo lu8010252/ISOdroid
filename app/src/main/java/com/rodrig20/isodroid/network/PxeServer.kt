@@ -300,7 +300,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // that is no longer in the menu.
         val entries = httpEntries(cfg)
         val peFiles = scanPeFiles(cfg, entries)
-        File(www, "wimboot.map").writeText(buildString {
+        val mapTmp = File(www, "wimboot.map.tmp")
+        mapTmp.writeText(buildString {
             for ((index, pe) in peFiles) {
                 val iso = entries[index].name
                 append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
@@ -308,6 +309,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
             }
         })
+        // Rename over the old map so a request during a refresh never
+        // reads a half-written one.
+        if (!mapTmp.renameTo(File(www, "wimboot.map"))) {
+            mapTmp.copyTo(File(www, "wimboot.map"), overwrite = true)
+            mapTmp.delete()
+        }
         // The script may point at the phone's own HTTP server; resolve the
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"

@@ -25,7 +25,7 @@ object Iso9660 {
     private const val PVD_OFFSET = 32768L
     private const val ROOT_RECORD_OFFSET = 156
     private const val MAX_DEPTH = 8
-    private const val MAX_DIR_BYTES = 16L * 1024 * 1024
+    private const val MAX_DIR_BYTES = 4L * 1024 * 1024
     private const val MIN_BOOT_WIM = 10L * 1024 * 1024
 
     /**

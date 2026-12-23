@@ -172,10 +172,25 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
                 continue;
             }
         };
+        let real_size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         let (base_offset, size) = match &virtual_file {
             Some(found) => (found.offset, found.length),
-            None => (0, file.metadata().map(|meta| meta.len()).unwrap_or(0)),
+            None => (0, real_size),
         };
+        // A virtual file must lie inside the real one. If the ISO was
+        // replaced by a smaller file, serving the declared length would
+        // short-read and desync the keep-alive connection; a 404 makes
+        // the boot script fall back to sanboot instead.
+        if virtual_file.is_some()
+            && base_offset.checked_add(size).map_or(true, |end| end > real_size)
+        {
+            eprintln!("http: {method} {path} -> 404 (virtual range outside file)");
+            status(&mut writer, 404, "Not Found", keep_alive)?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
         // An ISO is not a disk image: the first sectors of the file are
         // empty and the boot image of its El Torito record lives in the
         // middle of the file. iPXE reads such a file like a cd, so the
@@ -243,6 +258,13 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
         }
         let (start, end) = match range {
             Some((start, end)) => {
+                let (start, end) = if start == u64::MAX {
+                    // Suffix range: the last `end` bytes of the file.
+                    let suffix = end.unwrap_or(0).min(size);
+                    (size - suffix, None)
+                } else {
+                    (start, end)
+                };
                 let last = size.saturating_sub(1);
                 let end = end.unwrap_or(last).min(last);
                 if size == 0 || start > end || start >= size {
@@ -291,7 +313,7 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
             }
             continue;
         }
-        file.seek(SeekFrom::Start(base_offset + start))?;
+        file.seek(SeekFrom::Start(base_offset.saturating_add(start)))?;
         let mut position = start;
         let mut remaining = length;
         while remaining > 0 {
@@ -548,9 +570,11 @@ fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
     if start.is_empty() {
-        // A suffix range asks for the last bytes of the file.
+        // A suffix range asks for the last bytes of the file. The size
+        // is not known yet, so it is marked with a start of u64::MAX and
+        // resolved where the range is applied.
         let suffix: u64 = end.parse().ok()?;
-        return Some((0, Some(suffix)));
+        return Some((u64::MAX, Some(suffix)));
     }
     let start: u64 = start.parse().ok()?;
     if end.is_empty() {
