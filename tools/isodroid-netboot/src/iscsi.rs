@@ -728,9 +728,12 @@ struct Session {
     /// reinstatement matching and logging.
     isid: [u8; 6],
     requested_tsih: u16,
-    /// SCSI commands logged so far (first ones only, see scsi()).
-    scsi_logged: u32,
+    /// SCSI commands seen, and per-opcode (count, check-condition
+    /// count) statistics printed at session end. Opening a volume
+    /// is a long command sequence; the stats plus the detailed
+    /// early/non-read logging show where it stopped.
     scsi_total: u32,
+    scsi_stats: std::collections::HashMap<u8, (u64, u64)>,
     /// Socket clone registered at login for reinstatement shutdown.
     shutdown: Option<TcpStream>,
 }
@@ -759,8 +762,8 @@ impl Session {
             first_burst: 64 * 1024,
             isid: [0; 6],
             requested_tsih: 0,
-            scsi_logged: 0,
             scsi_total: 0,
+            scsi_stats: std::collections::HashMap::new(),
             shutdown: None,
         }
     }
@@ -934,6 +937,26 @@ fn handle(stream: TcpStream, job: &Job, peer: &str) -> io::Result<()> {
             Err(err) => format!("error: {err}"),
         }
     );
+    if !session.scsi_stats.is_empty() {
+        let mut stats: Vec<_> = session.scsi_stats.iter().collect();
+        stats.sort_by_key(|(opcode, _)| **opcode);
+        let summary: Vec<String> = stats
+            .iter()
+            .map(|(opcode, (count, checks))| {
+                if *checks > 0 {
+                    format!("{opcode:#04x}x{count}({checks} check)")
+                } else {
+                    format!("{opcode:#04x}x{count}")
+                }
+            })
+            .collect();
+        eprintln!(
+            "iscsi: scsi stats peer={} tsih={} {}",
+            session.peer,
+            session.tsih,
+            summary.join(" ")
+        );
+    }
     for (number, name) in release_session(session.tsih) {
         eprintln!(
             "iscsi: writable lun {number} ({name}, disk,rw) released by tsih={} peer={}",
@@ -1482,18 +1505,22 @@ fn scsi(
     let cdb: [u8; 16] = pdu.header[32..48].try_into().unwrap_or([0u8; 16]);
     let expected = be32(&pdu.header, 20);
     session.scsi_total += 1;
-    // Log the first commands of each session: enumeration is
-    // REPORT LUNS / INQUIRY / MODE SENSE / GET CONFIGURATION, so
-    // the log shows exactly where a PE that never shows the drive
-    // stopped, without logging every READ of a tool load.
-    let log_this = session.scsi_logged < 24;
+    // Detailed logging: the first 128 commands of a session (the
+    // whole enumeration + volume-open sequence), every non-READ
+    // command after that, and every CHECK CONDITION whenever it
+    // happens. Plain READs past the early window are counted in
+    // the per-opcode stats printed at session end instead of
+    // flooding the log during a tool load.
+    let is_read = matches!(cdb[0], 0x08 | 0x28 | 0xa8 | 0x88 | 0xbe);
+    let log_this = session.scsi_total <= 128 || !is_read;
     if log_this {
-        session.scsi_logged += 1;
         eprintln!(
             "iscsi: scsi #{} peer={} tsih={} opcode={:#04x} lun={} expected={} cdb={:02x?}",
             session.scsi_total, session.peer, session.tsih, cdb[0], pdu.lun(), expected, &cdb[..12]
         );
     }
+    let stat = session.scsi_stats.entry(cdb[0]).or_insert((0, 0));
+    stat.0 += 1;
     // REPORT LUNS claims any free disk for this session (a rescan
     // after the previous holder left picks it up); a command
     // addressed at a disk LUN does the same for that LUN.
@@ -1511,7 +1538,13 @@ fn scsi(
         return send_scsi_status(writer, session, pdu.itt(), expected, u64::from(expected), 0x00, None);
     }
     let outcome = execute(&cdb, pdu.lun(), &luns);
-    if log_this {
+    let is_check = matches!(outcome, Outcome::Check(_));
+    if is_check {
+        if let Some(stat) = session.scsi_stats.get_mut(&cdb[0]) {
+            stat.1 += 1;
+        }
+    }
+    if log_this || is_check {
         let label = match &outcome {
             Outcome::Good => "good".to_string(),
             Outcome::Data(bytes) => format!("data {} bytes", bytes.len()),
@@ -2701,9 +2734,20 @@ fn mode_sense(cdb: &[u8; 16], lun: &Lun, ten: bool) -> Outcome {
     // CD-ROM capabilities and mechanical status (MMC page 2Ah):
     // reads CD and DVD, writes nothing, tray loading.
     let mut caps_body = [0u8; 18];
-    caps_body[0] = 0x01; // CD-R read
-    caps_body[1] = 0x01; // DVD-ROM read
-    caps_body[5] = 0x20; // tray type loading mechanism
+    // Byte 2 (body[0]) is read capabilities: CD-R, CD-RW, DVD-ROM
+    // and DVD-R read. Byte 3 (body[1]) is write capabilities and
+    // must stay zero -- claiming CD-R write there while the
+    // profile says DVD-ROM made Windows treat the disc as a
+    // blank/foreign medium it would not open. (The old code had
+    // DVD-ROM read in the write byte and the tray mechanism one
+    // byte too late.)
+    caps_body[0] = 0x1b; // CD-R/CD-RW/DVD-ROM/DVD-R read
+    caps_body[1] = 0x00; // writes nothing
+    caps_body[2] = 0x70; // Mode 2 Form 1/2, multisession
+    // Byte 6 (body[4]): lock, eject, tray loading mechanism
+    // (001 in bits 7-5).
+    caps_body[4] = 0x29;
+    caps_body[5] = 0x04; // supports disc-present reporting
     caps_body[6] = 0xff; // maximum read speed, high byte
     caps_body[7] = 0xff;
     caps_body[12] = 0xff; // current read speed, high byte
@@ -2800,7 +2844,7 @@ fn get_configuration(cdb: &[u8; 16], lun: &Lun) -> Outcome {
     // Morphing.
     features.push((0x0002, 0, true, true, vec![0u8; 4]));
     // Removable medium: tray, eject allowed.
-    features.push((0x0003, 1, true, true, vec![0x40, 0, 0, 0]));
+    features.push((0x0003, 1, true, true, vec![0x30, 0, 0, 0])); // tray, eject allowed
     // Random readable: 2048-byte blocks.
     let mut random = Vec::new();
     random.extend_from_slice(&(SECTOR as u32).to_be_bytes());
@@ -2888,6 +2932,28 @@ fn read_toc(cdb: &[u8; 16], lun: &Lun) -> Outcome {
             data.extend_from_slice(&[0, 0x14, 1, 0]);
             data.extend_from_slice(&address(0));
         }
+        2 => {
+            // Full TOC: 11-byte descriptors. Windows asks for this
+            // on some drives to decide the session layout; refusing
+            // it can leave the volume unmounted.
+            data.extend_from_slice(&[0, 0, 1, 1]); // length, first/last session
+            let descriptor = |point: u8, lba: u64| -> [u8; 11] {
+                let [_, m, sec, f] = msf(lba);
+                [1, 0x14, 0, point, 0, 0, 0, 0, m, sec, f]
+            };
+            data.extend_from_slice(&descriptor(0xa0, 0)); // first track = 1 (in PMIN below)
+            let n = data.len();
+            data[n - 3] = 1; // PMIN: first track number
+            data[n - 2] = 0x14; // PSEC: disc type (CD-ROM XA / data)
+            data[n - 1] = 0;
+            data.extend_from_slice(&descriptor(0xa1, 0)); // last track
+            let n = data.len();
+            data[n - 3] = 1; // PMIN: last track number
+            data[n - 2] = 0;
+            data[n - 1] = 0;
+            data.extend_from_slice(&descriptor(0xa2, lun.sectors())); // lead-out
+            data.extend_from_slice(&descriptor(1, 0)); // track 1
+        }
         _ => return invalid_field(),
     }
     let length = (data.len() - 2) as u16;
@@ -2925,6 +2991,10 @@ fn read_track_information(cdb: &[u8; 16], lun: &Lun) -> Outcome {
     data[12..16].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
     let size = lun.sectors().min(0xffff_ffff) as u32;
     data[24..28].copy_from_slice(&size.to_be_bytes()); // track size
+    // Last recorded address: the final sector of the image. Zero
+    // here reads as an empty track to some mount paths.
+    let last = lun.sectors().saturating_sub(1).min(0xffff_ffff) as u32;
+    data[28..32].copy_from_slice(&last.to_be_bytes());
     data.truncate(alloc);
     Outcome::Data(data)
 }
@@ -2935,7 +3005,17 @@ fn get_event_status(cdb: &[u8; 16]) -> Outcome {
     let alloc = usize::from(be16(cdb, 7));
     let mut data = vec![0u8; 8];
     data[0..2].copy_from_slice(&6u16.to_be_bytes());
-    data[2] = 0x80; // no event available
+    // No event available, in a class the initiator asked about:
+    // cdb[4] is a bitmap of requested classes (media = bit 4),
+    // the response carries the class code. Echoing class 0 made
+    // Windows keep re-polling for a media event that never came.
+    let requested = cdb[4];
+    let class = if requested == 0 {
+        0
+    } else {
+        requested.trailing_zeros() as u8
+    };
+    data[2] = 0x80 | class;
     data[3] = 0x10; // media class supported
     data.truncate(alloc);
     Outcome::Data(data)
@@ -3055,6 +3135,37 @@ mod tests {
         ));
         assert_eq!(ten[3], 0x80);
         assert_eq!(usize::from(be16(&ten, 0)), ten.len() - 2);
+    }
+
+    #[test]
+    fn capabilities_page_says_dvd_read_and_no_write() {
+        let luns = vec![lun(0, 600_000 * SECTOR)];
+        let data = data_of(execute(&cdb(&[0x1a, 0, 0x2a, 0, 255]), 0, &luns));
+        // Page starts after the 4-byte header + 8-byte descriptor.
+        assert_eq!(data[12], 0x2a);
+        assert_eq!(data[14] & 0x08, 0x08); // DVD-ROM read
+        assert_eq!(data[15], 0x00); // write capabilities: none
+        assert_eq!(data[18] >> 5, 0x01); // tray loading mechanism
+    }
+
+    #[test]
+    fn read_toc_full_format_and_event_class_echo() {
+        let luns = vec![lun(0, 1000 * SECTOR)];
+        let toc = data_of(execute(
+            &cdb(&[0x43, 0x02, 0x02, 0, 0, 0, 1, 0xff, 0xff]),
+            0,
+            &luns,
+        ));
+        assert_eq!(usize::from(be16(&toc, 0)), toc.len() - 2);
+        assert_eq!(toc[7], 0xa0); // first descriptor point
+        // GET EVENT STATUS echoes the requested (media) class.
+        let event = data_of(execute(
+            &cdb(&[0x4a, 0x01, 0, 0, 0x10, 0, 0, 0, 8]),
+            0,
+            &luns,
+        ));
+        assert_eq!(event[2], 0x84); // NEA + media class (bitmap bit 4)
+        assert_eq!(event[3] & 0x10, 0x10); // media class supported
     }
 
     #[test]
