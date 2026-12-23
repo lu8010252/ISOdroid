@@ -299,6 +299,12 @@ struct Session {
     /// must not be bigger than this.
     max_recv: u32,
     discovery: bool,
+    /// TSIH assigned in the final login response (zero before that,
+    /// and never zero afterwards -- discovery sessions included).
+    tsih: u16,
+    /// Login requests seen on this connection, for logging and for
+    /// the first-response TargetPortalGroupTag.
+    login_count: u32,
     full_feature: bool,
     logged_in: bool,
     initiator: String,
@@ -312,6 +318,8 @@ impl Session {
             // The default before negotiation.
             max_recv: 8192,
             discovery: false,
+            tsih: 0,
+            login_count: 0,
             full_feature: false,
             logged_in: false,
             initiator: String::new(),
@@ -459,6 +467,12 @@ fn reject(
     header[2] = reason;
     put32(&mut header, 16, 0xffff_ffff);
     session.stamp(&mut header, true);
+    eprintln!(
+        "iscsi: reject opcode={:#04x} reason={:#04x} cmd_sn={}",
+        pdu.opcode(),
+        reason,
+        pdu.cmd_sn()
+    );
     write_pdu(writer, &mut header, &pdu.header)
 }
 
@@ -470,13 +484,13 @@ fn login(
     session: &mut Session,
     pdu: &Pdu,
 ) -> io::Result<bool> {
-    // Login is always immediate, whether or not the I bit is set:
-    // it carries the current CmdSN and does not advance ExpCmdSN.
-    // The first non-immediate command reuses the same CmdSN.
-    let cmd_sn = pdu.cmd_sn();
-    if cmd_sn.wrapping_sub(session.exp_cmd_sn) < 0x8000_0000 {
-        session.exp_cmd_sn = cmd_sn;
-    }
+    // The first Login Request of the leading connection has I=0 and
+    // consumes its CmdSN; later login requests are immediate and
+    // carry the next CmdSN without consuming it. ExpCmdSN in the
+    // response must acknowledge accordingly, or a strict initiator
+    // (Windows) drops the session.
+    session.note_cmd_sn(pdu);
+    session.login_count += 1;
     let flags = pdu.header[1];
     let transit = flags & 0x80 != 0;
     let current_stage = (flags >> 2) & 0x03;
@@ -531,32 +545,61 @@ fn login(
             answer.push(("DataDigest", "None".to_string()));
         }
     } else {
-        // Operational negotiation. Every value is the negotiated
-        // result, not just an echo: one connection, no unsolicited
-        // data (nothing is written), in-order PDUs, no error
-        // recovery beyond reconnecting.
-        let max_burst = text_value(&pairs, "MaxBurstLength")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.min(MAX_SEGMENT))
-            .unwrap_or(MAX_SEGMENT);
-        let first_burst = text_value(&pairs, "FirstBurstLength")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.min(64 * 1024))
-            .unwrap_or(64 * 1024);
-        answer.push(("MaxConnections", "1".to_string()));
-        answer.push(("InitialR2T", "Yes".to_string()));
-        answer.push(("ImmediateData", "No".to_string()));
-        answer.push(("MaxBurstLength", max_burst.to_string()));
-        answer.push(("FirstBurstLength", first_burst.to_string()));
-        answer.push(("MaxOutstandingR2T", "1".to_string()));
-        answer.push(("DataPDUInOrder", "Yes".to_string()));
-        answer.push(("DataSequenceInOrder", "Yes".to_string()));
-        answer.push(("DefaultTime2Wait", "2".to_string()));
-        answer.push(("DefaultTime2Retain", "20".to_string()));
-        answer.push(("ErrorRecoveryLevel", "0".to_string()));
+        // Operational negotiation. Only answer keys the initiator
+        // offered: a T=1 login response must not contain key=value
+        // pairs that may require a response, and Windows treats
+        // unoffered negotiation keys in the final response as a
+        // target error. Declarative keys (our own
+        // MaxRecvDataSegmentLength, TargetAlias) may always be sent.
+        let offered = |key: &str| text_value(&pairs, key).is_some();
+        let num = |key: &str, cap: u32| {
+            text_value(&pairs, key)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|v| v.min(cap))
+                .unwrap_or(cap)
+        };
+        if offered("MaxConnections") {
+            answer.push(("MaxConnections", "1".to_string()));
+        }
+        if offered("InitialR2T") {
+            answer.push(("InitialR2T", "Yes".to_string()));
+        }
+        if offered("ImmediateData") {
+            answer.push(("ImmediateData", "No".to_string()));
+        }
+        if offered("MaxBurstLength") {
+            answer.push(("MaxBurstLength", num("MaxBurstLength", MAX_SEGMENT).to_string()));
+        }
+        if offered("FirstBurstLength") {
+            answer.push(("FirstBurstLength", num("FirstBurstLength", 64 * 1024).to_string()));
+        }
+        if offered("MaxOutstandingR2T") {
+            answer.push(("MaxOutstandingR2T", "1".to_string()));
+        }
+        if offered("DataPDUInOrder") {
+            answer.push(("DataPDUInOrder", "Yes".to_string()));
+        }
+        if offered("DataSequenceInOrder") {
+            answer.push(("DataSequenceInOrder", "Yes".to_string()));
+        }
+        if offered("DefaultTime2Wait") {
+            answer.push(("DefaultTime2Wait", "2".to_string()));
+        }
+        if offered("DefaultTime2Retain") {
+            answer.push(("DefaultTime2Retain", "20".to_string()));
+        }
+        if offered("ErrorRecoveryLevel") {
+            answer.push(("ErrorRecoveryLevel", "0".to_string()));
+        }
         // Our own receive limit, the initiator sizes its PDUs by it.
         answer.push(("MaxRecvDataSegmentLength", MAX_SEGMENT.to_string()));
         answer.push(("TargetAlias", "ISOdroid".to_string()));
+    }
+    // The portal group serving this login, in the first response.
+    // Required when TargetName was given; harmless and expected by
+    // Windows quick connect in discovery too.
+    if session.login_count == 1 && status_class == 0 {
+        answer.push(("TargetPortalGroupTag", "1".to_string()));
     }
     let answer_refs: Vec<(&str, &str)> = answer
         .iter()
@@ -580,19 +623,36 @@ fn login(
     // Version-max and version-active: iSCSI version 0.
     header[2] = 0;
     header[3] = 0;
-    // ISID comes back as sent; TSIH is ours, nonzero for a normal
-    // session, zero for discovery.
+    // ISID comes back as sent. TSIH stays zero until the final
+    // login response, where it must be nonzero -- for discovery
+    // sessions too, or Windows reports a target error and never
+    // sends SendTargets.
     header[8..14].copy_from_slice(&pdu.header[8..14]);
-    let tsih = if session.discovery {
-        0
-    } else {
-        NEXT_TSIH.fetch_add(1, Ordering::Relaxed).max(1)
-    };
-    put16(&mut header, 14, tsih);
+    if transit && next_stage == 3 && status_class == 0 && session.tsih == 0 {
+        session.tsih = NEXT_TSIH.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    put16(&mut header, 14, session.tsih);
     put32(&mut header, 16, pdu.itt());
     session.stamp(&mut header, true);
     header[36] = status_class;
     header[37] = status_detail;
+    eprintln!(
+        "iscsi: login #{} csg={} nsg={} transit={} imm={} cmd_sn={} exp_cmd_sn={} stat_sn={} tsih={} discovery={} keys=[{}] answer=[{}] status={}/{}",
+        session.login_count,
+        current_stage,
+        next_stage,
+        transit,
+        pdu.immediate(),
+        pdu.cmd_sn(),
+        session.exp_cmd_sn,
+        be32(&header, 24),
+        session.tsih,
+        session.discovery,
+        pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
+        answer.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(","),
+        status_class,
+        status_detail
+    );
     write_pdu(writer, &mut header, &data)?;
 
     if status_class != 0 {
@@ -637,6 +697,17 @@ fn text(
     pdu: &Pdu,
 ) -> io::Result<()> {
     let pairs = parse_text(&pdu.data);
+    eprintln!(
+        "iscsi: text request imm={} cmd_sn={} exp_cmd_sn={} keys=[{}]",
+        pdu.immediate(),
+        pdu.cmd_sn(),
+        session.exp_cmd_sn,
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let mut data = Vec::new();
     if let Some(wanted) = text_value(&pairs, "SendTargets") {
         if wanted.eq_ignore_ascii_case("All")
