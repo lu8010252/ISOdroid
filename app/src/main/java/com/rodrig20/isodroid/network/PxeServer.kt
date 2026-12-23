@@ -48,10 +48,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     companion object {
         /** Built-in loaders shipped in assets/pxe (no runtime download needed). */
-        val LOADERS = listOf("ipxe-x86_64.efi", "ipxe-arm64.efi", "undionly.kpxe")
+        val LOADERS = listOf("ipxe-x86_64.efi", "ipxe-arm64.efi", "undionly.kpxe", "wimboot")
         private const val BASE = "/data/local/tmp/isodroid-pxe"
-        /** Script names the server generates itself, never accept them as imports. */
-        private val RESERVED = setOf("boot.ipxe", "autoexec.ipxe")
+        /**
+         * Names the server generates or ships itself, never accept them as
+         * imports: an imported file would shadow the built-in loader or
+         * the wimboot map in the served folder.
+         */
+        private val RESERVED = setOf("boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map")
     }
 
     /** Private folder holding user-imported boot files, persisted across restarts. */
@@ -286,14 +290,66 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     }
                 }
             }
+        // PE images among the entries are booted with wimboot: the map
+        // tells the HTTP server where boot.wim, BCD and boot.sdi live
+        // inside each ISO, so they are served as files of their own and
+        // downloaded in one go instead of being read sector by sector
+        // through the SAN emulation. The map is written even when it is
+        // empty: refreshing a running server copies files over but never
+        // deletes, so a stale map would keep serving files of an ISO
+        // that is no longer in the menu.
+        val entries = httpEntries(cfg)
+        val peFiles = scanPeFiles(cfg, entries)
+        File(www, "wimboot.map").writeText(buildString {
+            for ((index, pe) in peFiles) {
+                val iso = entries[index].name
+                append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
+                pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
+                pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
+            }
+        })
         // The script may point at the phone's own HTTP server; resolve the
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
         val baseUrl = "http://$ip:${cfg.httpPort}"
-        val script = buildScript(cfg, baseUrl)
+        val script = buildScript(cfg, baseUrl, entries, peFiles)
         File(www, "autoexec.ipxe").writeText(script)
         File(www, "boot.ipxe").writeText(script)
         return www
+    }
+
+    /**
+     * The PE files of every .iso entry, keyed by the entry's index in
+     * [entries] (the same index the menu and the wimboot.map use).
+     * Entries that are not PE images are simply absent.
+     */
+    private fun scanPeFiles(
+        cfg: PxeConfig,
+        entries: List<BootFile>
+    ): Map<Int, Iso9660.PeFiles> {
+        val found = LinkedHashMap<Int, Iso9660.PeFiles>()
+        entries.forEachIndexed { index, entry ->
+            if (!entry.name.endsWith(".iso", ignoreCase = true)) return@forEachIndexed
+            val file = entryFile(cfg, entry) ?: return@forEachIndexed
+            val pe = Iso9660.findPe(file) ?: return@forEachIndexed
+            IsoLog.i("pxe: ${entry.name} is a PE image, booting it with wimboot")
+            found[index] = pe
+        }
+        return found
+    }
+
+    /**
+     * The real file behind a menu entry: the single image of the settings
+     * (linked into the served folder by the start script, replacing a
+     * same-named import) or the imported file in the private folder.
+     */
+    private fun entryFile(cfg: PxeConfig, entry: BootFile): File? {
+        if (cfg.imagePath.isNotBlank() &&
+            entry.name == safeName(cfg.imageName.ifBlank { File(cfg.imagePath).name })
+        ) {
+            return File(cfg.imagePath).takeIf { it.isFile }
+        }
+        return File(customDir(), entry.name).takeIf { it.isFile }
     }
 
     /**
@@ -321,10 +377,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
      * network. Their size does not matter and they do not have to fit into
      * the memory of the option ROM.
      */
-    private fun buildScript(cfg: PxeConfig, baseUrl: String): String {
+    private fun buildScript(
+        cfg: PxeConfig,
+        baseUrl: String,
+        entries: List<BootFile>,
+        peFiles: Map<Int, Iso9660.PeFiles>
+    ): String {
         var raw = cfg.script.ifBlank { PxeConfig.DEFAULT_SCRIPT }
             .replace(PxeConfig.SERVER_PLACEHOLDER, baseUrl)
-        val entries = httpEntries(cfg)
         val chinese = raw.contains(PxeConfig.MENU_LANG_ZH)
         // The first file of the phone is the entry that is selected when the
         // menu opens. Without any file the menu starts on the local disk.
@@ -352,6 +412,30 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             handlers.append(":").append(value).append("\n")
             handlers.append("echo ").append(booting).append(entry.name)
                 .append(if (chinese) "..." else " from the phone...").append("\n")
+            // A PE image boots with wimboot: boot.wim is downloaded in one
+            // go over HTTP instead of being read sector by sector through
+            // the SAN emulation, which crawls over Wi-Fi. The virtual
+            // files pe<index>/... are ranges inside the ISO, served from
+            // wimboot.map. Any step failing falls through to sanboot.
+            val pe = peFiles[index]
+            if (pe != null) {
+                val fallback = value + "_sanboot"
+                handlers.append("kernel \${base-url}/wimboot || goto ").append(fallback).append("\n")
+                if (pe.bcd != null) {
+                    handlers.append("initrd \${base-url}/pe").append(index)
+                        .append("/BCD BCD || goto ").append(fallback).append("\n")
+                }
+                if (pe.bootSdi != null) {
+                    handlers.append("initrd \${base-url}/pe").append(index)
+                        .append("/boot.sdi boot.sdi || goto ").append(fallback).append("\n")
+                }
+                handlers.append("initrd \${base-url}/pe").append(index)
+                    .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
+                handlers.append("boot || goto ").append(fallback).append("\n")
+                handlers.append(":").append(fallback).append("\n")
+                handlers.append("echo ").append(booting).append(entry.name)
+                    .append(if (chinese) "（光盘模式）..." else " as a CD...").append("\n")
+            }
             // An ISO must be attached as a CD-ROM (drive 0xe0): plain
             // sanboot defaults to drive 0x80, presenting the ISO as a hard
             // disk, and the BIOS then cannot use its El Torito boot entry.

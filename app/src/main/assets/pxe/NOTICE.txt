@@ -22,3 +22,17 @@ MIT-licensed sources; they are not linked into ISOdroid code.
 Source code and the full licence text are available at https://ipxe.org/ and
 https://git.ipxe.org/ipxe.git . A written offer for the corresponding source
 can be obtained from the upstream project.
+
+The wimboot binary in this folder is the unmodified official v2.9.0
+release of the wimboot project (https://ipxe.org/wimboot), taken from
+https://github.com/ipxe/wimboot/releases/download/v2.9.0/wimboot
+(76,064 bytes). It boots a Windows PE image (boot.wim) over the network.
+
+wimboot is licensed under the GNU General Public License version 2 (or
+later); the licence text is in ipxe-COPYING.txt next to the binaries.
+It is distributed as an independent, aggregated work alongside
+ISOdroid's MIT-licensed sources; it is not linked into ISOdroid code.
+
+Source code is available at https://github.com/ipxe/wimboot and
+https://git.ipxe.org/wimboot.git . A written offer for the
+corresponding source can be obtained from the upstream project.

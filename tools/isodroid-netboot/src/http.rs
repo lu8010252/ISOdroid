@@ -138,7 +138,19 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
             continue;
         }
         let path = target.split('?').next().unwrap_or("/");
-        let file = match resolve(&job.www_dir, path) {
+        // A PE image boots with wimboot, which downloads boot.wim, BCD and
+        // boot.sdi as files of their own. They live inside the ISO, so the
+        // app writes wimboot.map with the place of each of them and the
+        // virtual paths pe<index>/boot.wim and friends are served as the
+        // matching range of the ISO file. Everything below (ranges,
+        // keep-alive, the log) works on the virtual file as if it were
+        // real, only the seek is shifted by the offset inside the ISO.
+        let virtual_file = wimboot_lookup(&job.www_dir, path);
+        let file = match &virtual_file {
+            Some(found) => Some(found.real.clone()),
+            None => resolve(&job.www_dir, path),
+        };
+        let file = match file {
             Some(file) => file,
             None => {
                 eprintln!("http: {method} {path} -> 404 (bad path)");
@@ -160,7 +172,10 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
                 continue;
             }
         };
-        let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let (base_offset, size) = match &virtual_file {
+            Some(found) => (found.offset, found.length),
+            None => (0, file.metadata().map(|meta| meta.len()).unwrap_or(0)),
+        };
         // An ISO is not a disk image: the first sectors of the file are
         // empty and the boot image of its El Torito record lives in the
         // middle of the file. iPXE reads such a file like a cd, so the
@@ -276,7 +291,7 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
             }
             continue;
         }
-        file.seek(SeekFrom::Start(start))?;
+        file.seek(SeekFrom::Start(base_offset + start))?;
         let mut position = start;
         let mut remaining = length;
         while remaining > 0 {
@@ -298,6 +313,52 @@ fn handle(stream: TcpStream, job: &Job) -> io::Result<()> {
             return Ok(());
         }
     }
+}
+
+/// One file of a PE image, as a range inside its ISO.
+struct VirtualFile {
+    /// The ISO in the served folder that holds the file.
+    real: std::path::PathBuf,
+    /// Where the file starts inside the ISO.
+    offset: u64,
+    /// How long the file is.
+    length: u64,
+}
+
+/// Looks a virtual wimboot path up in www/wimboot.map.
+///
+/// The app writes one line per file:
+/// `pe<index>/boot.wim<TAB><iso name><TAB><offset><TAB><length>`.
+/// The map is read for every request that could be a virtual path, so a
+/// refreshed menu takes effect without restarting the server; a missing
+/// or unreadable map simply means there are no virtual files. Other
+/// requests never touch the map, a sanboot transfer asks for thousands
+/// of ranges and must not pay for a file read each time.
+fn wimboot_lookup(www_dir: &str, path: &str) -> Option<VirtualFile> {
+    let trimmed = path.trim_start_matches('/');
+    // Only pe<digits>/<name> can be a virtual path.
+    let rest = trimmed.strip_prefix("pe")?;
+    let (index, name) = rest.split_once('/')?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) || name.is_empty() {
+        return None;
+    }
+    let map = std::fs::read_to_string(std::path::Path::new(www_dir).join("wimboot.map")).ok()?;
+    for line in map.lines() {
+        let mut fields = line.split('\t');
+        if fields.next() != Some(trimmed) {
+            continue;
+        }
+        let iso_name = fields.next()?;
+        let offset: u64 = fields.next()?.parse().ok()?;
+        let length: u64 = fields.next()?.parse().ok()?;
+        // The ISO is a plain file of the served folder, never a path.
+        if iso_name.is_empty() || iso_name.contains('/') || iso_name.contains('\\') {
+            return None;
+        }
+        let real = resolve(www_dir, iso_name)?;
+        return Some(VirtualFile { real, offset, length });
+    }
+    None
 }
 
 /// Reads what the kernel knows about the connection.
