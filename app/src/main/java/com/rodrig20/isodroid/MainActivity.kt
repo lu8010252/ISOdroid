@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sort
@@ -418,8 +419,10 @@ fun HomeScreen(
     val activeUsbCount = itemList.count { !it.network && it.isActive }
     val activeSmbCount = smbConfig.shares.size
 
-    // Two swipeable home pages: the item list and the PXE server page.
-    val pagerState = rememberPagerState(pageCount = { 2 })
+    // Three swipeable home pages: USB items, the PXE server and
+    // Wake-on-LAN (its own page; the PXE page outgrew it).
+    val pagerState = rememberPagerState(pageCount = { 3 })
+    var qrDialog by remember { mutableStateOf(false) }
     // The list order is user-defined and persisted in the DataStore itself.
     var orderDialog by remember { mutableStateOf(false) }
 
@@ -435,11 +438,8 @@ fun HomeScreen(
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    "ISOdroid",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f)
-                )
+                // USB list order lives at the far left; the sharing
+                // QR codes sit left of Settings on the right.
                 if (pagerState.currentPage == 0) {
                     IconButton(onClick = { orderDialog = true }) {
                         Icon(
@@ -448,6 +448,18 @@ fun HomeScreen(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                }
+                Text(
+                    "ISOdroid",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = { qrDialog = true }) {
+                    Icon(
+                        Icons.Default.QrCode2,
+                        contentDescription = tr("Sharing QR code"),
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
                 IconButton(onClick = onNavigateToSettings) {
                     Icon(
@@ -481,6 +493,11 @@ fun HomeScreen(
                     selected = pagerState.currentPage == 1,
                     onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
                     text = { Text("PXE", style = MaterialTheme.typography.labelLarge) }
+                )
+                Tab(
+                    selected = pagerState.currentPage == 2,
+                    onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
+                    text = { Text(tr("Wake"), style = MaterialTheme.typography.labelLarge) }
                 )
             }
             HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
@@ -764,10 +781,16 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(88.dp))
             }
                     }
-                } else {
+                } else if (page == 1) {
                     PxeScreen(rootManager)
+                } else {
+                    WolScreen(rootManager)
                 }
             }
+        }
+
+        if (qrDialog) {
+            ShareQrDialog(rootManager) { qrDialog = false }
         }
 
         // User-defined list order: move items up/down; the order is stored in

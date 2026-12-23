@@ -84,6 +84,19 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val lastEvent: String
     )
 
+    /**
+     * A saved Wake-on-LAN computer. [broadcast] empty means the
+     * subnet broadcast of the configured interface plus
+     * 255.255.255.255; [port] is the UDP port of the magic packet
+     * (9 by default, some routers only forward 7).
+     */
+    data class WolComputer(
+        val name: String,
+        val mac: String,
+        val broadcast: String = "",
+        val port: Int = 9
+    )
+
     companion object {
         /** Built-in loaders shipped in assets/pxe (no runtime download needed). */
         val LOADERS = listOf("ipxe-x86_64.efi", "ipxe-arm64.efi", "undionly.kpxe", "wimboot")
@@ -123,6 +136,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         /** SharedPreferences file for Wake-on-LAN / seen client MACs. */
         private const val WOL_PREFS = "isodroid_wol"
         private const val KEY_WOL_MACS = "wol_macs"
+        private const val KEY_WOL_COMPUTERS = "wol_computers"
         private const val KEY_SEEN_MACS = "seen_macs"
         private const val MAX_SAVED_MACS = 32
     }
@@ -620,6 +634,97 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         return normalized in before
     }
 
+    /**
+     * Saved Wake-on-LAN computers, oldest first. MACs saved by the
+     * older MAC-only UI are migrated in as unnamed computers, so an
+     * update keeps every saved entry.
+     */
+    fun wolComputers(): List<WolComputer> {
+        val stored = wolPrefs().getString(KEY_WOL_COMPUTERS, "").orEmpty()
+            .split("\n").mapNotNull { line ->
+                val parts = line.split("\t")
+                val mac = parts.getOrNull(1)?.let { normalizeMacAddress(it) }
+                    ?: return@mapNotNull null
+                WolComputer(
+                    name = parts.getOrNull(0).orEmpty(),
+                    mac = mac,
+                    broadcast = parts.getOrNull(2).orEmpty(),
+                    port = parts.getOrNull(3)?.toIntOrNull()?.coerceIn(1, 65535) ?: 9
+                )
+            }
+        val known = stored.map { it.mac }.toSet()
+        val migrated = savedWolMacs()
+            .mapNotNull { normalizeMacAddress(it) }
+            .filter { it !in known }
+            .map { WolComputer(name = "", mac = it) }
+        return (stored + migrated).takeLast(MAX_SAVED_MACS)
+    }
+
+    private fun storeWolComputers(computers: List<WolComputer>) {
+        // Tab/newline are the field/record separators; strip them
+        // from the free-text fields instead of escaping.
+        fun clean(value: String) = value.replace("\t", " ").replace("\n", " ").trim()
+        wolPrefs().edit().putString(
+            KEY_WOL_COMPUTERS,
+            computers.takeLast(MAX_SAVED_MACS).joinToString("\n") {
+                listOf(clean(it.name), it.mac, clean(it.broadcast), it.port.toString())
+                    .joinToString("\t")
+            }
+        ).apply()
+        // Keep the legacy MAC list in sync for any older reader.
+        storeMacs(KEY_WOL_MACS, computers.map { it.mac })
+    }
+
+    /**
+     * Adds or updates a saved computer, keyed by MAC. False when
+     * the MAC is malformed or a non-empty broadcast is not an IPv4
+     * address.
+     */
+    fun saveWolComputer(computer: WolComputer): Boolean {
+        val mac = normalizeMacAddress(computer.mac) ?: return false
+        val broadcast = computer.broadcast.trim()
+        if (broadcast.isNotEmpty() &&
+            broadcast.split(".").let { parts ->
+                parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 }
+            }
+        ) return false
+        val entry = computer.copy(
+            mac = mac,
+            broadcast = broadcast,
+            port = computer.port.coerceIn(1, 65535)
+        )
+        storeWolComputers(wolComputers().filter { it.mac != mac } + entry)
+        return true
+    }
+
+    /** Forgets a saved computer; true when it was saved. */
+    fun removeWolComputer(mac: String): Boolean {
+        val normalized = normalizeMacAddress(mac) ?: return false
+        val before = wolComputers()
+        storeWolComputers(before.filter { it.mac != normalized })
+        return before.any { it.mac == normalized }
+    }
+
+    /**
+     * Whether [mac] looks online now: the client list (daemon log
+     * + ARP + live TCP) knows it with an address, and that address
+     * answers a reachability probe. A PC that just woke may take a
+     * while to appear; false means "not seen yet", not "off".
+     */
+    suspend fun wolOnline(mac: String): Boolean {
+        val normalized = normalizeMacAddress(mac) ?: return false
+        val ip = clients().firstOrNull {
+            normalizeMacAddress(it.mac) == normalized && it.ip.isNotBlank()
+        }?.ip ?: return false
+        return withContext(Dispatchers.IO) {
+            try {
+                InetAddress.getByName(ip).isReachable(1200)
+            } catch (e: Exception) {
+                false
+            }
+        }
+    }
+
     private fun rememberSeenMacs(macs: List<String>) {
         val valid = macs.mapNotNull { normalizeMacAddress(it) }
         if (valid.isEmpty()) return
@@ -649,7 +754,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
      * [savedWolMacs]. Returns false for a malformed MAC or when no
      * packet could be sent.
      */
-    suspend fun wakeOnLan(mac: String, cfg: PxeConfig = loadConfig()): Boolean =
+    suspend fun wakeOnLan(
+        mac: String,
+        cfg: PxeConfig = loadConfig(),
+        broadcast: String = "",
+        port: Int = 9
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val normalized = normalizeMacAddress(mac)
                 ?: return@withContext false
@@ -661,8 +771,16 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             }
             val iface = address(cfg.iface)
             val destinations = LinkedHashSet<String>()
-            iface?.let { destinations.add(subnetBroadcast(it.ip, it.prefix)) }
-            destinations.add("255.255.255.255")
+            if (broadcast.isNotBlank()) {
+                // Advanced option: one explicit broadcast/unicast
+                // destination, e.g. a directed broadcast the router
+                // forwards into another subnet.
+                destinations.add(broadcast.trim())
+            } else {
+                iface?.let { destinations.add(subnetBroadcast(it.ip, it.prefix)) }
+                destinations.add("255.255.255.255")
+            }
+            val udpPort = port.coerceIn(1, 65535)
             var sent = false
             val socket = try {
                 DatagramSocket(null).apply {
@@ -686,7 +804,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                             sock.send(
                                 DatagramPacket(
                                     packet, packet.size,
-                                    InetAddress.getByName(destination), 9
+                                    InetAddress.getByName(destination), udpPort
                                 )
                             )
                             sent = true

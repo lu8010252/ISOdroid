@@ -235,7 +235,26 @@ private val ZH = mapOf(
     "iSCSI QR code" to "iSCSI 二维码",
     "No IP address yet" to "还没有 IP 地址",
     "No SMB share yet; the code opens the server root" to "还没有 SMB 共享，二维码打开的是服务器根目录",
-    "Text too long for a QR code" to "内容太长，无法生成二维码"
+    "Text too long for a QR code" to "内容太长，无法生成二维码",
+    "Sharing QR code" to "共享二维码",
+    "Add computer" to "添加电脑",
+    "Edit computer" to "编辑电脑",
+    "Computer name" to "电脑名称",
+    "e.g. Living room PC" to "如：客厅电脑",
+    "Advanced (optional)" to "高级选项（可选）",
+    "Broadcast address" to "广播地址",
+    "Auto" to "自动",
+    "UDP port" to "UDP 端口",
+    "Invalid MAC or broadcast address" to "MAC 或广播地址无效",
+    "Computer saved" to "电脑已保存",
+    "No saved computers yet" to "还没有保存的电脑",
+    "Tap a computer to wake it. The PC must have Wake-on-LAN enabled in BIOS and its network adapter." to "点电脑即可唤醒。电脑需在 BIOS 和网卡中开启网络唤醒。",
+    "Computer is online" to "电脑已上线",
+    "not seen online yet" to "尚未检测到上线",
+    "online" to "在线",
+    "port" to "端口",
+    "Waking..." to "唤醒中…",
+    "tap + to save" to "点 + 保存"
 )
 
 /** Translate a UI label when the device language is Chinese. */
