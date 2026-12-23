@@ -53,21 +53,24 @@ fn main() {
         job.tftp_port,
         job.http_port,
         job.iscsi_port,
-        job.dhcp_mode,
+        format!("{}/{}", job.mode, job.dhcp_mode),
         if job.boot_file.is_empty() { "auto" } else { job.boot_file.as_str() },
         job.upstream.map(|ip| ip.to_string()).unwrap_or_else(|| "broadcast".to_string()),
     );
 
+    // MODE=iscsi runs the iSCSI target alone, so the ISOs can be
+    // shared as CD drives without starting PXE (no DHCP/TFTP/HTTP).
+    let iscsi_only = job.mode == "iscsi";
     let mut workers = Vec::new();
-    {
+    if !iscsi_only {
         let shared = job.as_ref().clone();
         workers.push(thread::spawn(move || dhcp::serve(shared)));
     }
-    {
+    if !iscsi_only {
         let shared = job.as_ref().clone();
         workers.push(thread::spawn(move || tftp::serve(shared)));
     }
-    {
+    if !iscsi_only {
         let shared = job.as_ref().clone();
         workers.push(thread::spawn(move || http::serve(shared)));
     }
@@ -91,6 +94,8 @@ struct Job {
     iscsi_port: u16,
     www_dir: String,
     dhcp_mode: String,
+    /// "pxe" for the full netboot server, "iscsi" for the target alone.
+    mode: String,
     boot_file: String,
     /// The DHCP server of the router, the phone relays the requests to it.
     upstream: Option<Ipv4Addr>,
@@ -145,6 +150,7 @@ fn load_job(path: &str) -> Result<Job, String> {
         iscsi_port: number(&values, "ISCSI_PORT", 3260),
         www_dir,
         dhcp_mode: values.get("DHCP_MODE").cloned().unwrap_or_else(|| "proxy".to_string()),
+        mode: values.get("MODE").cloned().unwrap_or_else(|| "pxe".to_string()),
         boot_file: values.get("BOOT_FILE").cloned().unwrap_or_default(),
         upstream: values
             .get("UPSTREAM")

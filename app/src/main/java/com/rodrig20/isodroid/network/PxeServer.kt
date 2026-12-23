@@ -51,6 +51,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         /** Built-in loaders shipped in assets/pxe (no runtime download needed). */
         val LOADERS = listOf("ipxe-x86_64.efi", "ipxe-arm64.efi", "undionly.kpxe", "wimboot")
         private const val BASE = "/data/local/tmp/isodroid-pxe"
+        private const val ISCSI_BASE = "/data/local/tmp/isodroid-iscsi"
         /**
          * Names the server generates or ships itself, never accept them as
          * imports: an imported file would shadow the built-in loader or
@@ -160,6 +161,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     /** Starts the server with the given settings. Returns "Success" or "Error: ...". */
     suspend fun start(cfg: PxeConfig): String = withContext(Dispatchers.IO) {
+        // PXE serves iSCSI itself; a standalone instance would fight
+        // it for port 3260, so it is stopped first and the PXE one
+        // takes over with the same target and LUNs.
+        if (iscsiIsRunning()) {
+            IsoLog.i("pxe start: stopping standalone iSCSI, PXE takes over")
+            stopIscsi()
+        }
         val w = address(cfg.iface)
             ?: return@withContext "Error: No network interface found"
         val www = prepareWww(cfg)
@@ -268,6 +276,96 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     }
 
     fun localAddress(cfg: PxeConfig = loadConfig()): String = address(cfg.iface)?.ip.orEmpty()
+
+
+    // ---- Standalone iSCSI sharing (no PXE) ----
+
+    /** ISOs that would be shared, in LUN order. */
+    fun iscsiIsoNames(cfg: PxeConfig = loadConfig()): List<String> =
+        httpEntries(cfg).filter { it.name.endsWith(".iso", ignoreCase = true) }
+            .map { it.name }
+
+    /**
+     * Starts the iSCSI target alone, SMB-style: no DHCP/TFTP/HTTP, the
+     * ISOs of the boot file list as read-only CD drives on port 3260.
+     * Refused while PXE runs, because PXE already serves the same
+     * target on the same port.
+     */
+    suspend fun startIscsi(cfg: PxeConfig): String = withContext(Dispatchers.IO) {
+        if (isRunning()) {
+            return@withContext "Error: iSCSI already runs with PXE"
+        }
+        val w = address(cfg.iface)
+            ?: return@withContext "Error: No network interface found"
+        val names = iscsiIsoNames(cfg)
+        if (names.isEmpty()) {
+            return@withContext "Error: Add an ISO boot file first"
+        }
+        val www = prepareIscsiWww(cfg, names)
+            ?: return@withContext "Error: Could not prepare the ISO files"
+        val job = File.createTempFile("iscsi_job_", ".sh", appContext.cacheDir)
+        try {
+            job.setReadable(false, false)
+            job.setWritable(false, false)
+            job.setReadable(true, true)
+            job.setWritable(true, true)
+            job.writeText(
+                "NATIVE_DIR=${shellQuote(appContext.applicationInfo.nativeLibraryDir)}\n" +
+                    "WWW_SRC=${shellQuote(www.absolutePath)}\n" +
+                    "IP=${shellQuote(w.ip)}\n"
+            )
+            val result = rootManager.runNetbootScript(
+                "netboot_iscsi_start.sh", listOf(job.absolutePath)
+            )
+            IsoLog.i("iscsi start: -> $result (${names.size} iso lun(s) on ${w.ip})")
+            if (result.startsWith("Success")) PxeKeepAliveService.start(appContext)
+            result
+        } finally {
+            job.delete()
+        }
+    }
+
+    suspend fun stopIscsi(): String {
+        val result = rootManager.runNetbootScript("netboot_iscsi_stop.sh")
+        IsoLog.i("iscsi stop: -> $result")
+        // The keep-alive locks are shared with PXE; only drop them
+        // when PXE is not running either.
+        if (!isRunning()) PxeKeepAliveService.stop(appContext)
+        return result
+    }
+
+    suspend fun iscsiIsRunning(): Boolean {
+        val out = rootManager.runAsRootForChecking(
+            listOf("test -f $ISCSI_BASE/iscsi.pid && [ -d /proc/\$(cat $ISCSI_BASE/iscsi.pid) ] && echo Running || echo Stopped")
+        )
+        return out.trim() == "Running"
+    }
+
+    /** Standalone iSCSI log tail, for the status row. */
+    suspend fun iscsiLogTail(): String = rootManager.runAsRootForChecking(
+        listOf("tail -n 3 $ISCSI_BASE/iscsi.log 2>/dev/null | tr '\\n' '|' | cut -c1-180")
+    ).trim()
+
+    /** Folder with ISO links and iscsi.map for the standalone target. */
+    private fun prepareIscsiWww(cfg: PxeConfig, names: List<String>): File? {
+        val www = File(appContext.cacheDir, "iscsi_www").apply { mkdirs() }
+        www.listFiles()?.forEach { it.delete() }
+        val entries = httpEntries(cfg)
+        names.forEachIndexed { lun, name ->
+            val entry = entries.firstOrNull { it.name == name } ?: return@forEachIndexed
+            val file = entryFile(cfg, entry) ?: return@forEachIndexed
+            try {
+                Os.symlink(file.absolutePath, File(www, name).absolutePath)
+            } catch (e: Exception) {
+                IsoLog.w("iscsi: cannot link $name -> ${e.message}")
+            }
+            @Suppress("UNUSED_EXPRESSION") lun
+        }
+        File(www, "iscsi.map").writeText(
+            names.mapIndexed { lun, name -> "$lun\t$name\n" }.joinToString("")
+        )
+        return www
+    }
 
     /** Fills the served folder with built-in loaders and the user's script. */
     private fun prepareWww(cfg: PxeConfig): File? {

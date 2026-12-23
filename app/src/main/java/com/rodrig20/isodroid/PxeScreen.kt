@@ -39,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,6 +86,8 @@ fun PxeScreen(rootManager: RootManager) {
     var bootFile by remember { mutableStateOf(saved.bootFile) }
     var script by remember { mutableStateOf(saved.script) }
     var running by remember { mutableStateOf(false) }
+    var iscsiRunning by remember { mutableStateOf(false) }
+    var iscsiBusy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var ifaceMenu by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -134,6 +137,7 @@ fun PxeScreen(rootManager: RootManager) {
             script = PxeConfig.DEFAULT_SCRIPT
         }
         running = server.isRunning()
+        iscsiRunning = server.iscsiIsRunning()
         status = if (replaced) tr("Menu updated") else server.logTail()
     }
 
@@ -156,6 +160,7 @@ fun PxeScreen(rootManager: RootManager) {
             val r = server.isRunning()
             val tail = server.logTail()
             running = r
+            iscsiRunning = server.iscsiIsRunning()
             status = tail
             // Do not leave the wake/wifi locks held if the daemon died.
             if (!r) PxeKeepAliveService.stop(context)
@@ -385,6 +390,42 @@ fun PxeScreen(rootManager: RootManager) {
                     }
                 }
             }
+        }
+
+        // Standalone iSCSI sharing, like SMB: the ISOs as CD drives
+        // without starting PXE. While PXE runs it serves the same
+        // target itself, so the switch is locked on.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(tr("iSCSI sharing"), style = MaterialTheme.typography.labelMedium)
+                Text(
+                    text = when {
+                        running -> tr("Running with PXE") + " · " +
+                            server.localAddress(currentConfig()) + " · " +
+                            PxeServer.ISCSI_TARGET
+                        iscsiRunning -> server.localAddress(currentConfig()) +
+                            " · " + PxeServer.ISCSI_TARGET + " · " +
+                            server.iscsiIsoNames(currentConfig()).size + " ISO"
+                        else -> tr("Share ISOs as CD drives, no PXE needed")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = running || iscsiRunning,
+                enabled = !busy && !iscsiBusy && !running,
+                onCheckedChange = { on ->
+                    iscsiBusy = true
+                    scope.launch {
+                        val out = if (on) server.startIscsi(currentConfig())
+                        else server.stopIscsi()
+                        iscsiRunning = server.iscsiIsRunning()
+                        status = out.take(80).ifBlank { server.iscsiLogTail() }
+                        iscsiBusy = false
+                    }
+                }
+            )
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
