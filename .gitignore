@@ -22,3 +22,6 @@ debug.keystore
 
 # Kotlin build daemon state
 .kotlin/
+
+# The wimboot loader is downloaded by the build, it is not in the repository.
+app/src/main/assets/pxe/wimboot

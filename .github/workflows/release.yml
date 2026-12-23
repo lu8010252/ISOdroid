@@ -25,6 +25,12 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Fetch wimboot (official release, checksum pinned)
+        run: |
+          curl -fsSL -o app/src/main/assets/pxe/wimboot \
+            https://github.com/ipxe/wimboot/releases/download/v2.9.0/wimboot
+          echo "5f067ccdc4d084d5bf77b6c853bd0f8402dfc2b4cd1b103d358993ae97fae8e3  app/src/main/assets/pxe/wimboot" | sha256sum -c -
+
       - name: Run shell/diagnostic tests
         run: bash tests/run.sh
 
