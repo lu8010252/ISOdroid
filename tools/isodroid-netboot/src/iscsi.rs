@@ -292,6 +292,13 @@ struct SessionInfo {
     initiator: String,
     peer: String,
     discovery: bool,
+    /// ISID from the login request: with the initiator name and
+    /// peer IP it identifies a session reinstatement (the Windows
+    /// iBFT takeover logging in over the connection iPXE left).
+    isid: [u8; 6],
+    /// Clone of the connection socket, so a reinstating login can
+    /// close the stale connection it replaces.
+    shutdown: Option<TcpStream>,
 }
 
 /// Everything sessions share. Held only for map edits and the
@@ -326,15 +333,60 @@ fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
 /// which could reissue a live TSIH after wrap and could produce 0)
 /// keeps every session's id unique and nonzero. With at most
 /// MAX_CONNECTIONS sessions this cannot run dry in practice.
-fn allocate_tsih(info: SessionInfo) -> Option<u16> {
+fn allocate_tsih(info: SessionInfo) -> Option<(u16, Vec<(u16, Vec<(u32, String)>)>)> {
     let mut reg = lock_registry();
+    // Session reinstatement: a normal login with the same
+    // initiator name, ISID and peer IP as a live session replaces
+    // it (RFC 7143 session reinstatement). This is exactly the
+    // iPXE -> Windows iBFT takeover: iPXE's connection is left
+    // half-open when wimboot starts, then Windows logs in again
+    // from the same machine. Close the stale connection and drop
+    // its disk claims so the takeover is not refused (the old
+    // code rejected any nonzero-TSIH login with 02/06 and never
+    // reinstated, leaving Windows retrying forever) and does not
+    // lose the writable disk to its own previous incarnation.
+    // Peer IP (not port) is part of the match so two machines
+    // that happen to share a default initiator name/ISID do not
+    // kick each other off.
+    let peer_ip = info.peer.rsplit_once(':').map(|(ip, _)| ip.to_string());
+    let mut reinstated = Vec::new();
+    if !info.discovery {
+        let stale: Vec<u16> = reg
+            .sessions
+            .iter()
+            .filter(|(_, old)| {
+                !old.discovery
+                    && old.initiator == info.initiator
+                    && old.isid == info.isid
+                    && old.peer.rsplit_once(':').map(|(ip, _)| ip.to_string()) == peer_ip
+            })
+            .map(|(tsih, _)| *tsih)
+            .collect();
+        for tsih in stale {
+            if let Some(old) = reg.sessions.remove(&tsih) {
+                if let Some(stream) = old.shutdown {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            let mut released = Vec::new();
+            reg.claims.retain(|_, claim| {
+                if claim.tsih == tsih {
+                    released.push((claim.number, claim.name.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            reinstated.push((tsih, released));
+        }
+    }
     for _ in 0..=u16::MAX {
         let candidate = NEXT_TSIH.fetch_add(1, Ordering::Relaxed);
         if candidate == 0 || reg.sessions.contains_key(&candidate) {
             continue;
         }
         reg.sessions.insert(candidate, info);
-        return Some(candidate);
+        return Some((candidate, reinstated));
     }
     None
 }
@@ -672,6 +724,15 @@ struct Session {
     /// Negotiated write parameters (see login()).
     max_burst: u32,
     first_burst: u32,
+    /// ISID / requested TSIH from the login request, for
+    /// reinstatement matching and logging.
+    isid: [u8; 6],
+    requested_tsih: u16,
+    /// SCSI commands logged so far (first ones only, see scsi()).
+    scsi_logged: u32,
+    scsi_total: u32,
+    /// Socket clone registered at login for reinstatement shutdown.
+    shutdown: Option<TcpStream>,
 }
 
 impl Session {
@@ -696,6 +757,11 @@ impl Session {
             // RFC defaults until login negotiation says otherwise.
             max_burst: MAX_SEGMENT,
             first_burst: 64 * 1024,
+            isid: [0; 6],
+            requested_tsih: 0,
+            scsi_logged: 0,
+            scsi_total: 0,
+            shutdown: None,
         }
     }
 
@@ -852,7 +918,22 @@ fn answer_nop(writer: &mut TcpStream, session: &mut Session, pdu: &Pdu) -> io::R
 /// releasing its TSIH and disk claims however it ends.
 fn handle(stream: TcpStream, job: &Job, peer: &str) -> io::Result<()> {
     let mut session = Session::new(peer);
+    session.shutdown = stream.try_clone().ok();
     let result = handle_inner(stream, job, &mut session);
+    eprintln!(
+        "iscsi: session ended peer={} initiator={} tsih={} discovery={} full_feature={} logins={} scsi_commands={} result={}",
+        session.peer,
+        if session.initiator.is_empty() { "?" } else { &session.initiator },
+        session.tsih,
+        session.discovery,
+        session.full_feature,
+        session.login_count,
+        session.scsi_total,
+        match &result {
+            Ok(()) => "clean".to_string(),
+            Err(err) => format!("error: {err}"),
+        }
+    );
     for (number, name) in release_session(session.tsih) {
         eprintln!(
             "iscsi: writable lun {number} ({name}, disk,rw) released by tsih={} peer={}",
@@ -994,6 +1075,8 @@ fn login(
     // must acknowledge accordingly, or a strict initiator
     // (Windows) drops the session.
     session.login_count += 1;
+    session.isid.copy_from_slice(&pdu.header[8..14]);
+    session.requested_tsih = be16(&pdu.header, 14);
     let flags = pdu.header[1];
     let transit = flags & 0x80 != 0;
     let current_stage = (flags >> 2) & 0x03;
@@ -1017,16 +1100,18 @@ fn login(
             }
         }
     }
-    // A nonzero TSIH in a login request means "add a connection to
-    // that session" (MCS) or reinstate it. MaxConnections=1 rules
-    // MCS out, and reinstatement is not implemented: a reconnect
-    // with TSIH=0 is a new session with a fresh TSIH, and the disk
-    // claim (not session identity) is what stops two of them
-    // writing one image. Refuse with "too many connections"
-    // instead of silently merging state.
-    if be16(&pdu.header, 14) != 0 {
-        status_class = 0x02;
-        status_detail = 0x06;
+    // A nonzero TSIH in a login request is a reinstatement /
+    // add-connection attempt. MaxConnections=1 rules MCS out, but
+    // refusing it (02/06, the old behaviour) breaks the Windows
+    // iBFT takeover, which may present the TSIH/ISID iPXE left
+    // behind. Accept it as a reinstating login: allocate_tsih
+    // closes the stale same-initiator/ISID/peer session and this
+    // connection becomes the session with a fresh TSIH.
+    if session.requested_tsih != 0 {
+        eprintln!(
+            "iscsi: login with requested tsih={} from peer={} initiator={} (reinstatement; accepting as new session)",
+            session.requested_tsih, session.peer, session.initiator
+        );
     }
     if let Some(auth) = text_value(&pairs, "AuthMethod") {
         if !auth
@@ -1047,16 +1132,16 @@ fn login(
 
     // Answer the keys of the stage the initiator is in. Declarative
     // keys (InitiatorName, SessionType, TargetName) are not echoed.
-    let mut answer: Vec<(&str, String)> = Vec::new();
+    let mut answer: Vec<(String, String)> = Vec::new();
     if current_stage == 0 {
         if text_value(&pairs, "AuthMethod").is_some() {
-            answer.push(("AuthMethod", "None".to_string()));
+            answer.push(("AuthMethod".to_string(), "None".to_string()));
         }
         if text_value(&pairs, "HeaderDigest").is_some() {
-            answer.push(("HeaderDigest", "None".to_string()));
+            answer.push(("HeaderDigest".to_string(), "None".to_string()));
         }
         if text_value(&pairs, "DataDigest").is_some() {
-            answer.push(("DataDigest", "None".to_string()));
+            answer.push(("DataDigest".to_string(), "None".to_string()));
         }
     } else {
         // Operational negotiation. Only answer keys the initiator
@@ -1077,7 +1162,7 @@ fn login(
         // sessions (machines) may be logged in at once; each gets
         // its own thread, TSIH and sequence state.
         if offered("MaxConnections") {
-            answer.push(("MaxConnections", "1".to_string()));
+            answer.push(("MaxConnections".to_string(), "1".to_string()));
         }
         // InitialR2T=Yes (the OR negotiation result whenever we
         // say Yes) and ImmediateData=No (the AND result): the
@@ -1087,51 +1172,86 @@ fn login(
         // flight to drain. Unsolicited/immediate data is still
         // assembled if an initiator sends it anyway.
         if offered("InitialR2T") {
-            answer.push(("InitialR2T", "Yes".to_string()));
+            answer.push(("InitialR2T".to_string(), "Yes".to_string()));
         }
         if offered("ImmediateData") {
-            answer.push(("ImmediateData", "No".to_string()));
+            answer.push(("ImmediateData".to_string(), "No".to_string()));
         }
         if offered("MaxBurstLength") {
             // Also the cap on one R2T's DesiredDataTransferLength.
             session.max_burst = num("MaxBurstLength", MAX_SEGMENT).clamp(512, MAX_SEGMENT);
-            answer.push(("MaxBurstLength", session.max_burst.to_string()));
+            answer.push(("MaxBurstLength".to_string(), session.max_burst.to_string()));
         }
         if offered("FirstBurstLength") {
             session.first_burst = num("FirstBurstLength", 64 * 1024).clamp(512, 64 * 1024);
-            answer.push(("FirstBurstLength", session.first_burst.to_string()));
+            answer.push(("FirstBurstLength".to_string(), session.first_burst.to_string()));
         }
         if offered("MaxOutstandingR2T") {
-            answer.push(("MaxOutstandingR2T", "1".to_string()));
+            answer.push(("MaxOutstandingR2T".to_string(), "1".to_string()));
         }
         if offered("DataPDUInOrder") {
-            answer.push(("DataPDUInOrder", "Yes".to_string()));
+            answer.push(("DataPDUInOrder".to_string(), "Yes".to_string()));
         }
         if offered("DataSequenceInOrder") {
-            answer.push(("DataSequenceInOrder", "Yes".to_string()));
+            answer.push(("DataSequenceInOrder".to_string(), "Yes".to_string()));
         }
         if offered("DefaultTime2Wait") {
-            answer.push(("DefaultTime2Wait", "2".to_string()));
+            answer.push(("DefaultTime2Wait".to_string(), "2".to_string()));
         }
         if offered("DefaultTime2Retain") {
-            answer.push(("DefaultTime2Retain", "20".to_string()));
+            answer.push(("DefaultTime2Retain".to_string(), "20".to_string()));
         }
         if offered("ErrorRecoveryLevel") {
-            answer.push(("ErrorRecoveryLevel", "0".to_string()));
+            answer.push(("ErrorRecoveryLevel".to_string(), "0".to_string()));
         }
         // Our own receive limit, the initiator sizes its PDUs by it.
-        answer.push(("MaxRecvDataSegmentLength", MAX_SEGMENT.to_string()));
-        answer.push(("TargetAlias", "ISOdroid".to_string()));
+        answer.push(("MaxRecvDataSegmentLength".to_string(), MAX_SEGMENT.to_string()));
+        answer.push(("TargetAlias".to_string(), "ISOdroid".to_string()));
+    }
+    // Answer every other offered key explicitly. Silently ignoring
+    // a negotiation key leaves a strict initiator (Windows) to
+    // guess the result; it may drop the session and retry, which
+    // is indistinguishable from a target error in its UI.
+    // Obsolete marker keys get their RFC 7143 answers (No/Reject,
+    // never NotUnderstood); anything else unknown gets
+    // NotUnderstood. Declarative and known keys are not repeated.
+    const KNOWN_KEYS: &[&str] = &[
+        "InitiatorName", "InitiatorAlias", "SessionType", "TargetName",
+        "TargetAlias", "TargetPortalGroupTag", "AuthMethod",
+        "HeaderDigest", "DataDigest", "MaxConnections", "InitialR2T",
+        "ImmediateData", "MaxBurstLength", "FirstBurstLength",
+        "MaxOutstandingR2T", "DataPDUInOrder", "DataSequenceInOrder",
+        "DefaultTime2Wait", "DefaultTime2Retain", "ErrorRecoveryLevel",
+        "MaxRecvDataSegmentLength",
+    ];
+    for (key, _) in &pairs {
+        if KNOWN_KEYS.iter().any(|known| known.eq_ignore_ascii_case(key))
+            || answer.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            continue;
+        }
+        let value = if key.eq_ignore_ascii_case("OFMarker")
+            || key.eq_ignore_ascii_case("IFMarker")
+        {
+            "No"
+        } else if key.eq_ignore_ascii_case("OFMarkInt")
+            || key.eq_ignore_ascii_case("IFMarkInt")
+        {
+            "Reject"
+        } else {
+            "NotUnderstood"
+        };
+        answer.push((key.clone(), value.to_string()));
     }
     // The portal group serving this login, in the first response.
     // Required when TargetName was given; harmless and expected by
     // Windows quick connect in discovery too.
     if session.login_count == 1 && status_class == 0 {
-        answer.push(("TargetPortalGroupTag", "1".to_string()));
+        answer.push(("TargetPortalGroupTag".to_string(), "1".to_string()));
     }
     let answer_refs: Vec<(&str, &str)> = answer
         .iter()
-        .map(|(key, value)| (*key, value.as_str()))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     let data = if status_class == 0 {
         build_text(&answer_refs)
@@ -1161,8 +1281,18 @@ fn login(
             initiator: session.initiator.clone(),
             peer: session.peer.clone(),
             discovery: session.discovery,
+            isid: session.isid,
+            shutdown: session.shutdown.as_ref().and_then(|s| s.try_clone().ok()),
         }) {
-            Some(tsih) => session.tsih = tsih,
+            Some((tsih, reinstated)) => {
+                session.tsih = tsih;
+                for (old_tsih, released) in reinstated {
+                    eprintln!(
+                        "iscsi: session reinstated peer={} initiator={} old_tsih={} new_tsih={} released_claims={:?}",
+                        session.peer, session.initiator, old_tsih, tsih, released
+                    );
+                }
+            }
             None => {
                 // Target error: no TSIH free. Unreachable under
                 // MAX_CONNECTIONS, but never hand out 0 or a
@@ -1179,8 +1309,12 @@ fn login(
     header[36] = status_class;
     header[37] = status_detail;
     eprintln!(
-        "iscsi: login #{} csg={} nsg={} transit={} imm={} cmd_sn={} exp_cmd_sn={} stat_sn={} tsih={} discovery={} keys=[{}] answer=[{}] status={}/{}",
+        "iscsi: login #{} peer={} initiator={} isid={:02x?} requested_tsih={} csg={} nsg={} transit={} imm={} cmd_sn={} exp_cmd_sn={} stat_sn={} tsih={} discovery={} keys=[{}] answer=[{}] status={}/{}",
         session.login_count,
+        session.peer,
+        session.initiator,
+        session.isid,
+        session.requested_tsih,
         current_stage,
         next_stage,
         transit,
@@ -1191,7 +1325,7 @@ fn login(
         session.tsih,
         session.discovery,
         pairs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
-        answer.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(","),
+        answer.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
         status_class,
         status_detail
     );
@@ -1200,7 +1334,8 @@ fn login(
 
     if status_class != 0 {
         eprintln!(
-            "iscsi: login refused (class {status_class} detail {status_detail})"
+            "iscsi: login refused peer={} initiator={} requested_tsih={} (class {status_class} detail {status_detail})",
+            session.peer, session.initiator, session.requested_tsih
         );
         return Ok(false);
     }
@@ -1346,11 +1481,53 @@ fn scsi(
 ) -> io::Result<()> {
     let cdb: [u8; 16] = pdu.header[32..48].try_into().unwrap_or([0u8; 16]);
     let expected = be32(&pdu.header, 20);
+    session.scsi_total += 1;
+    // Log the first commands of each session: enumeration is
+    // REPORT LUNS / INQUIRY / MODE SENSE / GET CONFIGURATION, so
+    // the log shows exactly where a PE that never shows the drive
+    // stopped, without logging every READ of a tool load.
+    let log_this = session.scsi_logged < 24;
+    if log_this {
+        session.scsi_logged += 1;
+        eprintln!(
+            "iscsi: scsi #{} peer={} tsih={} opcode={:#04x} lun={} expected={} cdb={:02x?}",
+            session.scsi_total, session.peer, session.tsih, cdb[0], pdu.lun(), expected, &cdb[..12]
+        );
+    }
     // REPORT LUNS claims any free disk for this session (a rescan
     // after the previous holder left picks it up); a command
     // addressed at a disk LUN does the same for that LUN.
     let luns = visible_luns(job, session, cdb[0] == 0xa0, Some(pdu.lun()));
-    match execute(&cdb, pdu.lun(), &luns) {
+    // Parameter-data commands (MODE SELECT, SEND DIAGNOSTIC):
+    // collect and discard the data via R2T instead of answering
+    // GOOD at once, which would leave the initiator's Data-Out
+    // to arrive as a stray PDU and get the session rejected
+    // mid-enumeration.
+    if matches!(cdb[0], 0x15 | 0x55 | 0x1d) && expected > 0 {
+        drain_parameter_data(reader, writer, session, pdu)?;
+        if log_this {
+            eprintln!("iscsi: scsi #{} opcode={:#04x} -> good (parameter data drained)", session.scsi_total, cdb[0]);
+        }
+        return send_scsi_status(writer, session, pdu.itt(), expected, u64::from(expected), 0x00, None);
+    }
+    let outcome = execute(&cdb, pdu.lun(), &luns);
+    if log_this {
+        let label = match &outcome {
+            Outcome::Good => "good".to_string(),
+            Outcome::Data(bytes) => format!("data {} bytes", bytes.len()),
+            Outcome::Read { length, .. } => format!("read {length} bytes"),
+            Outcome::Write { blocks, .. } => format!("write {blocks} blocks"),
+            Outcome::Sync { .. } => "sync".to_string(),
+            Outcome::Check(sense) => format!(
+                "check key={:#04x} asc={:#04x} ascq={:#04x}",
+                sense.get(2).copied().unwrap_or(0),
+                sense.get(12).copied().unwrap_or(0),
+                sense.get(13).copied().unwrap_or(0)
+            ),
+        };
+        eprintln!("iscsi: scsi #{} opcode={:#04x} -> {}", session.scsi_total, cdb[0], label);
+    }
+    match outcome {
         Outcome::Check(sense_data) => {
             // No data moved and no R2T sent: with InitialR2T=Yes
             // the initiator has sent nothing and will send
@@ -1591,6 +1768,62 @@ fn next_data_out(
         }
         session.pending.push_back(pdu);
     }
+}
+
+/// Collects and discards a parameter-data transfer (MODE SELECT
+/// and friends): immediate/unsolicited bytes first, then R2T-paced
+/// Data-Out until ExpectedDataTransferLength is accounted for.
+fn drain_parameter_data(
+    reader: &mut TcpStream,
+    writer: &mut TcpStream,
+    session: &mut Session,
+    pdu: &Pdu,
+) -> io::Result<()> {
+    let expected = u64::from(be32(&pdu.header, 20));
+    let mut received = (pdu.data.len() as u64).min(expected);
+    let mut unsolicited_open = !pdu.data.is_empty() && pdu.header[1] & FLAG_FINAL == 0;
+    while unsolicited_open && received < expected {
+        let data_pdu = match next_data_out(reader, writer, session, pdu.itt())? {
+            Some(data_pdu) => data_pdu,
+            None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed during parameter data")),
+        };
+        received += data_pdu.data.len() as u64;
+        if data_pdu.header[1] & FLAG_FINAL != 0 {
+            unsolicited_open = false;
+        }
+    }
+    let mut r2t_sn = 0u32;
+    while received < expected {
+        let desired = (expected - received)
+            .min(u64::from(session.max_burst))
+            .min(u64::from(MAX_SEGMENT)) as u32;
+        let ttt = session.next_ttt();
+        let mut header = build_r2t(
+            pdu.header[8..16].try_into().unwrap_or([0u8; 8]),
+            pdu.itt(),
+            ttt,
+            session.stat_sn,
+            session.exp_cmd_sn,
+            session.max_cmd_sn(),
+            r2t_sn,
+            received.min(u64::from(u32::MAX)) as u32,
+            desired,
+        );
+        r2t_sn = r2t_sn.wrapping_add(1);
+        write_pdu(writer, &mut header, &[])?;
+        let burst_end = received + u64::from(desired);
+        loop {
+            let data_pdu = match next_data_out(reader, writer, session, pdu.itt())? {
+                Some(data_pdu) => data_pdu,
+                None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed during parameter data")),
+            };
+            received += data_pdu.data.len() as u64;
+            if data_pdu.header[1] & FLAG_FINAL != 0 || received >= burst_end {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Collects and stores one WRITE's data: immediate/unsolicited
@@ -3139,9 +3372,11 @@ mod tests {
             initiator: "iqn.test".to_string(),
             peer: peer.to_string(),
             discovery: false,
+            isid: [1, 2, 3, 4, 5, 6],
+            shutdown: None,
         };
-        let a = allocate_tsih(info("10.0.0.1:1")).unwrap();
-        let b = allocate_tsih(info("10.0.0.2:2")).unwrap();
+        let (a, _) = allocate_tsih(info("10.0.0.1:1")).unwrap();
+        let (b, _) = allocate_tsih(info("10.0.0.2:2")).unwrap();
         assert_ne!(a, 0);
         assert_ne!(b, 0);
         assert_ne!(a, b);
@@ -3168,14 +3403,20 @@ mod tests {
             initiator: "iqn.first".to_string(),
             peer: "10.0.0.1:1".to_string(),
             discovery: false,
+            isid: [1; 6],
+            shutdown: None,
         })
-        .unwrap();
+        .unwrap()
+        .0;
         let second = allocate_tsih(SessionInfo {
             initiator: "iqn.second".to_string(),
             peer: "10.0.0.2:2".to_string(),
             discovery: false,
+            isid: [2; 6],
+            shutdown: None,
         })
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(matches!(
             try_claim(first, "iqn.first", "10.0.0.1:1", &disk),
             ClaimOutcome::Claimed

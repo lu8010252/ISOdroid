@@ -1394,6 +1394,19 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     // the iBFT cannot keep pointing at the wrong ISO.
                     val uri = "iscsi:$phoneIp::$ISCSI_PORT:" +
                         "${lun.toString(16)}:$ISCSI_TARGET"
+                    // keep-san makes iPXE retain/describe the SAN
+                    // connection for the OS taking over via iBFT.
+                    // Clearing the gateway in the iBFT avoids the
+                    // classic Windows iSCSI-boot stall/retry where
+                    // the PE tries to reach a same-subnet target via
+                    // the router before its network is fully up; all
+                    // HTTP downloads are already done at this point.
+                    // The initiator IQN matches the Windows PE
+                    // default recorded in the iBFT, so the takeover
+                    // login is the same initiator identity iPXE used.
+                    handlers.append("set keep-san 1\n")
+                    handlers.append("set initiator-iqn iqn.1991-05.com.microsoft:minwinpc\n")
+                    handlers.append("set netX/gateway 0.0.0.0 ||\n")
                     handlers.append("sanunhook --drive ").append(ISCSI_HOOK_DRIVE)
                         .append(" ||\n")
                     handlers.append("sanhook --drive ").append(ISCSI_HOOK_DRIVE)
