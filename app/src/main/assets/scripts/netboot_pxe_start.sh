@@ -130,6 +130,7 @@ umask 077
     echo "MAC=$(sq "$MAC_ADDR")"
     echo "IP=$(sq "${IP:-}")"
     echo "HTTP_PORT=$(sq "${HTTP_PORT:-8080}")"
+    echo "ISCSI_PORT=$(sq "${ISCSI_PORT:-3260}")"
     echo "WWW_DIR=$(sq "$WWW")"
     echo "DHCP_MODE=$(sq "${DHCP_MODE:-proxy}")"
     echo "BOOT_FILE=$(sq "${BOOT_FILE:-}")"

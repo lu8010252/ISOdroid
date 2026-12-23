@@ -56,7 +56,15 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
          * imports: an imported file would shadow the built-in loader or
          * the wimboot map in the served folder.
          */
-        private val RESERVED = setOf("boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map")
+        private val RESERVED = setOf(
+            "boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map", "iscsi.map"
+        )
+
+        /** The iSCSI target port; the initiator's quick connect uses it. */
+        const val ISCSI_PORT = 3260
+
+        /** The one iSCSI target, one CD-ROM LUN per ISO. */
+        const val ISCSI_TARGET = "iqn.2026-12.isodroid:iso"
         /** A BCD store is tens of KiB; anything bigger is not one. */
         private const val MAX_BCD_BYTES = 1024L * 1024
     }
@@ -348,11 +356,45 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             mapTmp.copyTo(File(www, "wimboot.map"), overwrite = true)
             mapTmp.delete()
         }
+        // Every ISO is also an iSCSI CD-ROM: a PE booted with wimboot
+        // only has its WIM, so the external tool packages inside the
+        // ISO (HotPE's HotProgMods and friends) are missing from the
+        // desktop. Mounting the ISO over iSCSI from inside the PE
+        // brings them back. The map tells the daemon which file is
+        // which LUN, dense from zero in menu order; like wimboot.map
+        // it is written even when empty so a refresh cannot leave a
+        // stale ISO mounted.
+        val iscsiLuns = LinkedHashMap<Int, Int>()
+        entries.forEachIndexed { index, entry ->
+            if (entry.name.endsWith(".iso", ignoreCase = true)) {
+                iscsiLuns[index] = iscsiLuns.size
+            }
+        }
+        val iscsiTmp = File(www, "iscsi.map.tmp")
+        iscsiTmp.writeText(buildString {
+            for ((index, lun) in iscsiLuns) {
+                append("$lun\t${entries[index].name}\n")
+            }
+        })
+        if (!iscsiTmp.renameTo(File(www, "iscsi.map"))) {
+            iscsiTmp.copyTo(File(www, "iscsi.map"), overwrite = true)
+            iscsiTmp.delete()
+        }
+        if (iscsiLuns.isNotEmpty()) {
+            IsoLog.i(
+                "pxe: iSCSI target $ISCSI_TARGET on port $ISCSI_PORT, " +
+                    iscsiLuns.entries.joinToString(", ") { (index, lun) ->
+                        "LUN $lun=${entries[index].name}"
+                    }
+            )
+        }
         // The script may point at the phone's own HTTP server; resolve the
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
         val baseUrl = "http://$ip:${cfg.httpPort}"
-        val script = buildScript(cfg, baseUrl, entries, peFiles, linuxFiles, patchedBcd)
+        val script = buildScript(
+            cfg, baseUrl, entries, peFiles, linuxFiles, patchedBcd, ip, iscsiLuns
+        )
         File(www, "autoexec.ipxe").writeText(script)
         File(www, "boot.ipxe").writeText(script)
         return www
@@ -484,7 +526,9 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         entries: List<BootFile>,
         peFiles: Map<Int, Iso9660.PeFiles>,
         linuxFiles: Map<Int, Iso9660.LinuxFiles>,
-        patchedBcd: Set<Int> = emptySet()
+        patchedBcd: Set<Int> = emptySet(),
+        phoneIp: String = "",
+        iscsiLuns: Map<Int, Int> = emptyMap()
     ): String {
         var raw = cfg.script.ifBlank { PxeConfig.DEFAULT_SCRIPT }
             .replace(PxeConfig.SERVER_PLACEHOLDER, baseUrl)
@@ -532,6 +576,28 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val pe = peFiles[index]
             if (pe != null) {
                 val fallback = value + "_sanboot"
+                // The tool packages of the PE live in the ISO, not in
+                // the WIM wimboot downloads. Tell the user how to
+                // mount the ISO as a CD drive from inside the PE, and
+                // give them a moment to read it before the boot takes
+                // the screen over.
+                val lun = iscsiLuns[index]
+                if (lun != null && phoneIp.isNotBlank()) {
+                    if (chinese) {
+                        handlers.append("echo 进 PE 后打开 iSCSI 发起程序，快速连接 ")
+                            .append(phoneIp)
+                            .append("，连接目标 ").append(ISCSI_TARGET)
+                            .append("，本镜像是 LUN ").append(lun)
+                            .append("，光驱里有外置工具。\n")
+                    } else {
+                        handlers.append("echo In the PE, open the iSCSI initiator, quick connect to ")
+                            .append(phoneIp)
+                            .append(", connect target ").append(ISCSI_TARGET)
+                            .append(" - this image is LUN ").append(lun)
+                            .append(", the CD drive holds the external tools.\n")
+                    }
+                    handlers.append("sleep 3\n")
+                }
                 handlers.append("kernel \${base-url}/wimboot || goto ").append(fallback).append("\n")
                 if (pe.bcd != null) {
                     // A patched BCD is a plain file in the served
@@ -653,6 +719,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         appendLine("MAC=${shellQuote(w.mac)}")
         appendLine("IP=${shellQuote(w.ip)}")
         appendLine("HTTP_PORT=${cfg.httpPort}")
+        appendLine("ISCSI_PORT=$ISCSI_PORT")
         appendLine("DHCP_MODE=${shellQuote(cfg.mode)}")
         appendLine("BOOT_FILE=${shellQuote(cfg.bootFile)}")
     }

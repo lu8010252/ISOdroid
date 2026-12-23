@@ -7,12 +7,16 @@
 //!  - answers PXE DHCP queries (proxy mode: the router keeps assigning
 //!    addresses, the helper only adds the boot file options),
 //!  - serves the iPXE loader over TFTP,
-//!  - serves the boot script and the image over HTTP.
+//!  - serves the boot script and the image over HTTP,
+//!  - exposes the ISOs as read-only iSCSI CD-ROMs, so a PE that was
+//!    booted with wimboot can mount its own ISO for the tool packages
+//!    that are not inside the WIM.
 //!
 //! It stays in the foreground and is killed by the start script.
 
 mod dhcp;
 mod http;
+mod iscsi;
 mod net;
 mod tftp;
 
@@ -39,7 +43,7 @@ fn main() {
     // One line with every binding detail, so the log shows which interface
     // the daemon actually listens on even before any PC sends a packet.
     println!(
-        "Ready {} {} | iface={} route={} dhcp={} proxy={} tftp={} http={} mode={} boot={} upstream={}",
+        "Ready {} {} | iface={} route={} dhcp={} proxy={} tftp={} http={} iscsi={} mode={} boot={} upstream={}",
         job.ip,
         job.http_port,
         if job.iface.is_empty() { "all" } else { job.iface.as_str() },
@@ -48,6 +52,7 @@ fn main() {
         4011,
         job.tftp_port,
         job.http_port,
+        job.iscsi_port,
         job.dhcp_mode,
         if job.boot_file.is_empty() { "auto" } else { job.boot_file.as_str() },
         job.upstream.map(|ip| ip.to_string()).unwrap_or_else(|| "broadcast".to_string()),
@@ -66,6 +71,10 @@ fn main() {
         let shared = job.as_ref().clone();
         workers.push(thread::spawn(move || http::serve(shared)));
     }
+    {
+        let shared = job.as_ref().clone();
+        workers.push(thread::spawn(move || iscsi::serve(shared)));
+    }
     for worker in workers {
         let _ = worker.join();
     }
@@ -79,6 +88,7 @@ struct Job {
     dhcp_port: u16,
     tftp_port: u16,
     http_port: u16,
+    iscsi_port: u16,
     www_dir: String,
     dhcp_mode: String,
     boot_file: String,
@@ -132,6 +142,7 @@ fn load_job(path: &str) -> Result<Job, String> {
         dhcp_port: number(&values, "DHCP_PORT", 67),
         tftp_port: number(&values, "TFTP_PORT", 69),
         http_port: number(&values, "HTTP_PORT", 8080),
+        iscsi_port: number(&values, "ISCSI_PORT", 3260),
         www_dir,
         dhcp_mode: values.get("DHCP_MODE").cloned().unwrap_or_else(|| "proxy".to_string()),
         boot_file: values.get("BOOT_FILE").cloned().unwrap_or_default(),
