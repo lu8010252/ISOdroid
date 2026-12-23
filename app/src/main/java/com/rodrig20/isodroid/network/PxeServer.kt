@@ -352,10 +352,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             handlers.append(":").append(value).append("\n")
             handlers.append("echo ").append(booting).append(entry.name)
                 .append(if (chinese) "..." else " from the phone...").append("\n")
-            // An ISO carries its own boot entry, a raw image is booted as a
-            // hard disk.
+            // An ISO must be attached as a CD-ROM (drive 0xe0): plain
+            // sanboot defaults to drive 0x80, presenting the ISO as a hard
+            // disk, and the BIOS then cannot use its El Torito boot entry.
+            // A raw image is booted as a hard disk.
             val sanboot = if (entry.name.endsWith(".iso", ignoreCase = true)) {
-                "sanboot"
+                "sanboot --no-describe --drive 0xe0"
             } else {
                 "sanboot --drive 0x80"
             }
