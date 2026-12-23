@@ -300,6 +300,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // that is no longer in the menu.
         val entries = httpEntries(cfg)
         val peFiles = scanPeFiles(cfg, entries)
+        val linuxFiles = scanLinuxFiles(cfg, entries, peFiles.keys)
         val mapTmp = File(www, "wimboot.map.tmp")
         mapTmp.writeText(buildString {
             for ((index, pe) in peFiles) {
@@ -307,6 +308,29 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
                 pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
                 pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
+            }
+            // Linux images share the pe<index>/ virtual namespace and
+            // the same map format, so the HTTP server needs no change:
+            // it matches the whole path against a map line, slashes
+            // included, which the archiso payload path relies on.
+            for ((index, linux) in linuxFiles) {
+                val iso = entries[index].name
+                append("pe$index/vmlinuz\t$iso\t${linux.kernel.offset}\t${linux.kernel.length}\n")
+                append("pe$index/initrd\t$iso\t${linux.initrd.offset}\t${linux.initrd.length}\n")
+                when (linux.kind) {
+                    Iso9660.LinuxKind.LIVE -> linux.payload?.let {
+                        append("pe$index/filesystem.squashfs\t$iso\t${it.offset}\t${it.length}\n")
+                    }
+                    Iso9660.LinuxKind.ARCH -> {
+                        linux.payload?.let {
+                            append("pe$index/arch/x86_64/airootfs.sfs\t$iso\t${it.offset}\t${it.length}\n")
+                        }
+                        linux.checksum?.let {
+                            append("pe$index/arch/x86_64/airootfs.sha512\t$iso\t${it.offset}\t${it.length}\n")
+                        }
+                    }
+                    Iso9660.LinuxKind.CASPER -> Unit
+                }
             }
         })
         // Rename over the old map so a request during a refresh never
@@ -319,7 +343,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
         val baseUrl = "http://$ip:${cfg.httpPort}"
-        val script = buildScript(cfg, baseUrl, entries, peFiles)
+        val script = buildScript(cfg, baseUrl, entries, peFiles, linuxFiles)
         File(www, "autoexec.ipxe").writeText(script)
         File(www, "boot.ipxe").writeText(script)
         return www
@@ -341,6 +365,27 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val pe = Iso9660.findPe(file) ?: return@forEachIndexed
             IsoLog.i("pxe: ${entry.name} is a PE image, booting it with wimboot")
             found[index] = pe
+        }
+        return found
+    }
+
+    /**
+     * The boot files of every .iso entry that is a recognised Linux
+     * image and not already a PE image, keyed like [scanPeFiles].
+     */
+    private fun scanLinuxFiles(
+        cfg: PxeConfig,
+        entries: List<BootFile>,
+        peIndexes: Set<Int>
+    ): Map<Int, Iso9660.LinuxFiles> {
+        val found = LinkedHashMap<Int, Iso9660.LinuxFiles>()
+        entries.forEachIndexed { index, entry ->
+            if (index in peIndexes) return@forEachIndexed
+            if (!entry.name.endsWith(".iso", ignoreCase = true)) return@forEachIndexed
+            val file = entryFile(cfg, entry) ?: return@forEachIndexed
+            val linux = Iso9660.findLinux(file) ?: return@forEachIndexed
+            IsoLog.i("pxe: ${entry.name} is a Linux image (${linux.kind}), booting its kernel directly")
+            found[index] = linux
         }
         return found
     }
@@ -388,7 +433,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         cfg: PxeConfig,
         baseUrl: String,
         entries: List<BootFile>,
-        peFiles: Map<Int, Iso9660.PeFiles>
+        peFiles: Map<Int, Iso9660.PeFiles>,
+        linuxFiles: Map<Int, Iso9660.LinuxFiles>
     ): String {
         var raw = cfg.script.ifBlank { PxeConfig.DEFAULT_SCRIPT }
             .replace(PxeConfig.SERVER_PLACEHOLDER, baseUrl)
@@ -414,7 +460,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val handlers = StringBuilder()
         entries.forEachIndexed { index, entry ->
             val value = "file$index"
+            val marker = when {
+                peFiles.containsKey(index) -> " [wimboot]"
+                linuxFiles.containsKey(index) -> " [linux]"
+                else -> ""
+            }
             items.append("item ").append(value).append("        ").append(entry.name)
+                .append(marker)
                 .append(" (").append(entry.sizeLabel).append(")").append("\n")
             handlers.append(":").append(value).append("\n")
             handlers.append("echo ").append(booting).append(entry.name)
@@ -438,6 +490,34 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 }
                 handlers.append("initrd \${base-url}/pe").append(index)
                     .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
+                handlers.append("boot || goto ").append(fallback).append("\n")
+                handlers.append(":").append(fallback).append("\n")
+                handlers.append("echo ").append(booting).append(entry.name)
+                    .append(if (chinese) "（光盘模式）..." else " as a CD...").append("\n")
+            }
+            // A Linux image boots its kernel and initrd directly: the
+            // sanboot CD vanishes once the kernel takes over, so the
+            // installer would not find its own medium. Each family
+            // gets the parameter that makes its initrd fetch the rest
+            // over HTTP from the phone. Any step failing falls
+            // through to sanboot.
+            val linux = linuxFiles[index]
+            if (linux != null) {
+                val fallback = value + "_sanboot"
+                val params = when (linux.kind) {
+                    // casper downloads the whole ISO into RAM.
+                    Iso9660.LinuxKind.CASPER ->
+                        "boot=casper netboot=url url=\${base-url}/" + urlEncodeName(entry.name) + " ip=dhcp"
+                    Iso9660.LinuxKind.LIVE ->
+                        "boot=live fetch=\${base-url}/pe$index/filesystem.squashfs ip=dhcp"
+                    Iso9660.LinuxKind.ARCH ->
+                        "archisobasedir=arch archiso_http_srv=\${base-url}/pe$index/ ip=dhcp"
+                }
+                handlers.append("kernel \${base-url}/pe").append(index)
+                    .append("/vmlinuz ").append(params)
+                    .append(" || goto ").append(fallback).append("\n")
+                handlers.append("initrd \${base-url}/pe").append(index)
+                    .append("/initrd || goto ").append(fallback).append("\n")
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)
@@ -498,6 +578,18 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         appendLine("HTTP_PORT=${cfg.httpPort}")
         appendLine("DHCP_MODE=${shellQuote(cfg.mode)}")
         appendLine("BOOT_FILE=${shellQuote(cfg.bootFile)}")
+    }
+
+    /** Percent-encodes a file name for a kernel parameter URL. */
+    private fun urlEncodeName(name: String): String = buildString {
+        for (byte in name.toByteArray(Charsets.UTF_8)) {
+            val c = byte.toInt().toChar()
+            if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "._-") {
+                append(c)
+            } else {
+                append('%').append(String.format("%02X", byte.toInt() and 0xff))
+            }
+        }
     }
 
     private fun safeName(name: String): String {

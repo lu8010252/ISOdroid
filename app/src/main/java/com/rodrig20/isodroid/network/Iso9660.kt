@@ -4,15 +4,17 @@ import java.io.File
 import java.io.RandomAccessFile
 
 /**
- * Minimal ISO 9660 directory reader, just enough to find the files of a
- * Windows PE image inside an .iso so they can be served on their own
- * (wimboot) instead of booting the whole ISO as a CD.
+ * Minimal ISO 9660 directory reader, just enough to find the boot
+ * files inside an .iso (a Windows PE image for wimboot, a Linux kernel
+ * and initrd for direct boot) so they can be served on their own
+ * instead of booting the whole ISO as a CD.
  *
- * Only the primary volume descriptor and plain ISO 9660 names are read:
- * no Joliet, no Rock Ridge. PE images carry the plain uppercase names
- * (SOURCES/BOOT.WIM, BOOT/BCD, BOOT/BOOT.SDI), so that is enough.
- * Anything unexpected makes the scan return an empty map and the caller
- * falls back to booting the ISO as it is.
+ * The Joliet supplementary descriptor is preferred when present: the
+ * primary tree truncates names to 8.3 (FILESYSTEM.SQUASHFS does not
+ * survive it), while Joliet carries the real names. PE images carry
+ * the same names in both trees. No Rock Ridge. Anything unexpected
+ * makes the scan return an empty map and the caller falls back to
+ * booting the ISO as it is.
  */
 object Iso9660 {
     /** Where one file lives inside the ISO: byte offset and length. */
@@ -21,12 +23,31 @@ object Iso9660 {
     /** The files wimboot needs from a PE image. BCD/boot.sdi may be absent. */
     data class PeFiles(val bootWim: Extent, val bcd: Extent?, val bootSdi: Extent?)
 
+    /** Which live-boot family a Linux ISO belongs to. */
+    enum class LinuxKind { CASPER, LIVE, ARCH }
+
+    /**
+     * The files a Linux ISO is booted from directly. [payload] is the
+     * root filesystem image the initrd downloads over HTTP
+     * (filesystem.squashfs / airootfs.sfs); casper has none, it
+     * downloads the whole ISO. [checksum] is Arch's airootfs.sha512.
+     */
+    data class LinuxFiles(
+        val kind: LinuxKind,
+        val kernel: Extent,
+        val initrd: Extent,
+        val payload: Extent?,
+        val checksum: Extent?
+    )
+
     private const val SECTOR = 2048L
     private const val PVD_OFFSET = 32768L
     private const val ROOT_RECORD_OFFSET = 156
     private const val MAX_DEPTH = 8
     private const val MAX_DIR_BYTES = 4L * 1024 * 1024
     private const val MIN_BOOT_WIM = 10L * 1024 * 1024
+    // Kernel + initrd are downloaded into RAM by iPXE before boot.
+    private const val MAX_KERNEL_INITRD = 512L * 1024 * 1024
 
     /**
      * Every file of the ISO as "DIR/NAME" (uppercase, no ";1" version
@@ -59,22 +80,90 @@ object Iso9660 {
         )
     }
 
+    /**
+     * The boot files of a mainstream Linux live/install ISO, or null
+     * when it is not one of the recognised families:
+     * casper (Ubuntu & co), live-boot (Debian live) and archiso.
+     * A needed file split over several extents (over 4 GiB) cannot be
+     * served as one HTTP range, so those images fall back to sanboot.
+     */
+    fun findLinux(file: File): LinuxFiles? {
+        val (files, multiExtent) = scanAll(file)
+        if (files.isEmpty()) return null
+        fun pick(vararg paths: String): Pair<String, Extent>? =
+            paths.firstOrNull { files.containsKey(it) }?.let { it to files.getValue(it) }
+        fun pickPrefix(dir: String, prefix: String): Pair<String, Extent>? =
+            files.entries.firstOrNull {
+                it.key.startsWith("$dir/$prefix") && !it.key.removePrefix("$dir/").contains('/')
+            }?.let { it.key to it.value }
+        fun build(
+            kind: LinuxKind,
+            kernel: Pair<String, Extent>?,
+            initrd: Pair<String, Extent>?,
+            payload: Pair<String, Extent>?,
+            payloadRequired: Boolean,
+            checksum: Pair<String, Extent>? = null
+        ): LinuxFiles? {
+            if (kernel == null || initrd == null) return null
+            if (payloadRequired && payload == null) return null
+            val needed = listOfNotNull(kernel, initrd, payload, checksum)
+            if (needed.any { it.first in multiExtent }) return null
+            if (kernel.second.length <= 0 || initrd.second.length <= 0) return null
+            if (kernel.second.length + initrd.second.length > MAX_KERNEL_INITRD) return null
+            return LinuxFiles(kind, kernel.second, initrd.second, payload?.second, checksum?.second)
+        }
+        return build(
+            LinuxKind.CASPER,
+            pick("CASPER/VMLINUZ", "CASPER/VMLINUZ.EFI"),
+            pick("CASPER/INITRD", "CASPER/INITRD.GZ", "CASPER/INITRD.LZ", "CASPER/INITRD.XZ"),
+            payload = null, payloadRequired = false
+        ) ?: build(
+            LinuxKind.LIVE,
+            pickPrefix("LIVE", "VMLINUZ"),
+            pickPrefix("LIVE", "INITRD"),
+            pick("LIVE/FILESYSTEM.SQUASHFS"), payloadRequired = true
+        ) ?: build(
+            LinuxKind.ARCH,
+            pick("ARCH/BOOT/X86_64/VMLINUZ-LINUX"),
+            pick("ARCH/BOOT/X86_64/INITRAMFS-LINUX.IMG"),
+            pick("ARCH/X86_64/AIROOTFS.SFS"), payloadRequired = true,
+            checksum = pick("ARCH/X86_64/AIROOTFS.SHA512")
+        )
+    }
+
     /** The file map plus the paths that are split over several extents. */
     private fun scanAll(file: File): Pair<Map<String, Extent>, Set<String>> {
         return try {
             RandomAccessFile(file, "r").use { raf ->
                 if (raf.length() < PVD_OFFSET + SECTOR) return emptyMap<String, Extent>() to emptySet()
-                val pvd = ByteArray(SECTOR.toInt())
-                raf.seek(PVD_OFFSET)
-                raf.readFully(pvd)
-                if (pvd[0].toInt() != 1 || String(pvd, 1, 5, Charsets.US_ASCII) != "CD001") {
-                    return emptyMap<String, Extent>() to emptySet()
+                // Walk the volume descriptors: the primary one, plus a
+                // Joliet supplementary one when the image has it.
+                var primary: Record? = null
+                var joliet: Record? = null
+                var sector = PVD_OFFSET / SECTOR
+                while (sector < PVD_OFFSET / SECTOR + 16) {
+                    val desc = ByteArray(SECTOR.toInt())
+                    raf.seek(sector * SECTOR)
+                    raf.readFully(desc)
+                    if (String(desc, 1, 5, Charsets.US_ASCII) != "CD001") break
+                    when (desc[0].toInt()) {
+                        1 -> primary = parseRecord(desc, ROOT_RECORD_OFFSET, jolietNames = false)
+                        2 -> {
+                            // Joliet escape sequences %/@, %/C, %/E at 88.
+                            val esc = String(desc, 88, 3, Charsets.US_ASCII)
+                            if (esc == "%/@" || esc == "%/C" || esc == "%/E") {
+                                joliet = parseRecord(desc, ROOT_RECORD_OFFSET, jolietNames = true)
+                            }
+                        }
+                        255 -> break
+                    }
+                    sector++
                 }
-                val root = parseRecord(pvd, ROOT_RECORD_OFFSET)
+                val root = joliet ?: primary
                     ?: return emptyMap<String, Extent>() to emptySet()
                 val files = LinkedHashMap<String, Extent>()
                 val multiExtent = HashSet<String>()
-                walk(raf, root, "", 0, files, multiExtent, HashSet())
+                walk(raf, root, "", 0, files, multiExtent, HashSet(), jolietNames = joliet != null)
                 files to multiExtent
             }
         } catch (e: Exception) {
@@ -91,7 +180,7 @@ object Iso9660 {
     )
 
     /** One directory record at [at] inside [bytes], or null if malformed. */
-    private fun parseRecord(bytes: ByteArray, at: Int): Record? {
+    private fun parseRecord(bytes: ByteArray, at: Int, jolietNames: Boolean): Record? {
         if (at < 0 || at >= bytes.size) return null
         val recordLength = bytes[at].toInt() and 0xff
         if (recordLength < 34 || at + recordLength > bytes.size) return null
@@ -103,7 +192,13 @@ object Iso9660 {
             length = u32le(bytes, at + 10),
             isDirectory = flags and 0x02 != 0,
             multiExtent = flags and 0x80 != 0,
-            name = String(bytes, at + 33, nameLength, Charsets.US_ASCII)
+            name = if (jolietNames && nameLength > 1) {
+                // Joliet names are UCS-2 big-endian; "." and ".." stay
+                // the single bytes 0x00 and 0x01.
+                String(bytes, at + 33, nameLength, Charsets.UTF_16BE)
+            } else {
+                String(bytes, at + 33, nameLength, Charsets.US_ASCII)
+            }
         )
     }
 
@@ -120,7 +215,8 @@ object Iso9660 {
         depth: Int,
         files: MutableMap<String, Extent>,
         multiExtent: MutableSet<String>,
-        visited: MutableSet<Long>
+        visited: MutableSet<Long>,
+        jolietNames: Boolean
     ) {
         if (depth > MAX_DEPTH || dir.length <= 0 || dir.length > MAX_DIR_BYTES) return
         if (!visited.add(dir.extentLba)) return
@@ -136,7 +232,7 @@ object Iso9660 {
                 at = ((at / SECTOR.toInt()) + 1) * SECTOR.toInt()
                 continue
             }
-            val record = parseRecord(bytes, at) ?: return
+            val record = parseRecord(bytes, at, jolietNames) ?: return
             at += recordLength
             // "." and ".." are the single bytes 0x00 and 0x01.
             if (record.name.length == 1 && record.name[0].code <= 1) continue
@@ -144,7 +240,7 @@ object Iso9660 {
             if (name.isEmpty()) continue
             val path = if (prefix.isEmpty()) name else "$prefix/$name"
             if (record.isDirectory) {
-                walk(raf, record, path, depth + 1, files, multiExtent, visited)
+                walk(raf, record, path, depth + 1, files, multiExtent, visited, jolietNames)
             } else {
                 if (record.multiExtent) multiExtent.add(path)
                 // A later extent of a multi-extent file repeats the name;
