@@ -438,8 +438,13 @@ fun HomeScreen(
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // USB list order lives at the far left; the sharing
-                // QR codes sit left of Settings on the right.
+                Text(
+                    "ISOdroid",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                // Right side, left to right: USB list order (USB page
+                // only), sharing QR codes, Settings.
                 if (pagerState.currentPage == 0) {
                     IconButton(onClick = { orderDialog = true }) {
                         Icon(
@@ -449,11 +454,6 @@ fun HomeScreen(
                         )
                     }
                 }
-                Text(
-                    "ISOdroid",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f)
-                )
                 IconButton(onClick = { qrDialog = true }) {
                     Icon(
                         Icons.Default.QrCode2,
