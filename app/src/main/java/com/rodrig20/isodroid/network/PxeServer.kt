@@ -559,8 +559,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 linuxFiles.containsKey(index) -> " [linux]"
                 else -> ""
             }
-            // bootmgr.exe is a helper for wimboot, not a boot entry.
-            if (!entry.name.equals("bootmgr.exe", ignoreCase = true)) {
+            // bootmgr.exe/bootmgfw.efi are helpers for wimboot, not
+            // boot entries.
+            if (!entry.name.equals("bootmgr.exe", ignoreCase = true) &&
+                !entry.name.equals("bootmgfw.efi", ignoreCase = true)) {
                 items.append("item ").append(value).append("        ").append(entry.name)
                 .append(marker)
                     .append(" (").append(entry.sizeLabel).append(")").append("\n")
@@ -607,32 +609,77 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     } else {
                         "\${base-url}/pe$index/BCD"
                     }
-                    handlers.append("initrd ").append(bcdUrl)
-                        .append(" BCD || goto ").append(fallback).append("\n")
+                    handlers.append("initrd --name BCD ").append(bcdUrl)
+                        .append(" || goto ").append(fallback).append("\n")
                 }
                 if (pe.bootSdi != null) {
-                    handlers.append("initrd \${base-url}/pe").append(index)
-                        .append("/boot.sdi boot.sdi || goto ").append(fallback).append("\n")
+                    handlers.append("initrd --name boot.sdi \${base-url}/pe").append(index)
+                        .append("/boot.sdi || goto ").append(fallback).append("\n")
                 }
-                handlers.append("initrd \${base-url}/pe").append(index)
-                    .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
+                handlers.append("initrd --name boot.wim \${base-url}/pe").append(index)
+                    .append("/boot.wim || goto ").append(fallback).append("\n")
                 // A custom PE names its WIM differently (HotPE:
                 // kernel.wim) and its BCD points at that name, so the
                 // same file is injected under both names.
                 if (pe.wimName != "boot.wim") {
-                    handlers.append("initrd \${base-url}/pe").append(index)
-                        .append("/boot.wim ").append(pe.wimName)
-                        .append(" || goto ").append(fallback).append("\n")
+                    handlers.append("initrd --name ").append(pe.wimName)
+                        .append(" \${base-url}/pe").append(index)
+                        .append("/boot.wim || goto ").append(fallback).append("\n")
                 }
-                // Custom PE images strip \Windows\Boot\PXE\bootmgr.exe
-                // from the WIM, and the ISO root bootmgr is a real-mode
-                // stub wimboot cannot load. A bootmgr.exe the user added
-                // as a boot file (extracted from a Windows image) is
-                // injected for every PE entry.
-                if (entries.any { it.name.equals("bootmgr.exe", ignoreCase = true) }) {
-                    handlers.append("initrd \${base-url}/bootmgr.exe bootmgr.exe")
-                        .append(" || goto ").append(fallback).append("\n")
+                // Custom PE images strip the boot manager from the WIM
+                // (\Windows\Boot\PXE\bootmgr.exe for BIOS,
+                // \Windows\Boot\EFI\bootmgfw.efi for UEFI), and the
+                // ISO root bootmgr is a real-mode stub wimboot cannot
+                // load. A bootmgr.exe/bootmgfw.efi the user added as a
+                // boot file (extracted from a Windows image) is
+                // injected for every PE entry, chosen by platform:
+                // wimboot on UEFI cannot use bootmgr.exe and vice
+                // versa. The BCD .exe paths are rewritten to .efi by
+                // wimboot itself on UEFI.
+                val hasBiosBootmgr = entries.any {
+                    it.name.equals("bootmgr.exe", ignoreCase = true)
                 }
+                val hasEfiBootmgr = entries.any {
+                    it.name.equals("bootmgfw.efi", ignoreCase = true)
+                }
+                handlers.append("iseq \${platform} efi && goto ")
+                    .append(value).append("_efi ||\n")
+                if (hasBiosBootmgr) {
+                    handlers.append("initrd --name bootmgr.exe \${base-url}/bootmgr.exe")
+                        .append(" || goto ").append(fallback).append("\n")
+                } else {
+                    handlers.append("echo ").append(
+                        if (chinese) {
+                            "提示：未添加 bootmgr.exe，若 WIM 内也没有，PE 将无法启动。" +
+                                "请从 Windows 镜像提取 \\Windows\\Boot\\PXE\\bootmgr.exe 添加为启动文件。"
+                        } else {
+                            "Note: no bootmgr.exe boot file; if the WIM has none either, " +
+                                "the PE cannot start. Add \\Windows\\Boot\\PXE\\bootmgr.exe " +
+                                "extracted from a Windows image."
+                        }
+                    ).append("\n")
+                }
+                handlers.append("goto ").append(value).append("_wimboot\n")
+                handlers.append(":").append(value).append("_efi\n")
+                if (hasEfiBootmgr) {
+                    handlers.append("initrd --name bootmgfw.efi \${base-url}/bootmgfw.efi")
+                        .append(" || goto ").append(fallback).append("\n")
+                } else {
+                    handlers.append("echo ").append(
+                        if (chinese) {
+                            "提示：UEFI 启动 PE 需要 bootmgfw.efi，当前未添加，" +
+                                "若 WIM 内也没有将无法启动。请从 Windows 镜像提取 " +
+                                "\\Windows\\Boot\\EFI\\bootmgfw.efi 添加为启动文件，或改用 BIOS/CSM 启动。"
+                        } else {
+                            "Note: UEFI PE boot needs bootmgfw.efi, which is not added; " +
+                                "if the WIM has none either it cannot start. Add " +
+                                "\\Windows\\Boot\\EFI\\bootmgfw.efi extracted from a " +
+                                "Windows image, or boot via BIOS/CSM."
+                        }
+                    ).append("\n")
+                    handlers.append("sleep 3\n")
+                }
+                handlers.append(":").append(value).append("_wimboot\n")
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)
@@ -675,6 +722,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             } else {
                 "sanboot --drive 0x80"
             }
+            // sanboot is a BIOS INT 13h mechanism; on UEFI it cannot
+            // present an ISO as a CD, so warn instead of failing mute.
+            handlers.append("iseq \${platform} efi && echo ").append(
+                if (chinese) "提示：UEFI 下光盘模式（sanboot）基本不可用，请用 wimboot/linux 条目或 BIOS/CSM 启动。"
+                else "Note: CD mode (sanboot) does not work on UEFI; use a wimboot/linux entry or BIOS/CSM."
+            ).append(" ||\n")
             handlers.append(sanboot).append(" \${base-url}/").append(entry.name)
                 .append(" || chain \${base-url}/").append(entry.name)
                 .append(" || goto ").append(value).append("_failed").append("\n")
