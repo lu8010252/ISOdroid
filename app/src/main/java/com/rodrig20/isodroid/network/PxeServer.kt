@@ -490,6 +490,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 }
                 handlers.append("initrd \${base-url}/pe").append(index)
                     .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
+                // A custom PE names its WIM differently (HotPE:
+                // kernel.wim) and its BCD points at that name, so the
+                // same file is injected under both names.
+                if (pe.wimName != "boot.wim") {
+                    handlers.append("initrd \${base-url}/pe").append(index)
+                        .append("/boot.wim ").append(pe.wimName)
+                        .append(" || goto ").append(fallback).append("\n")
+                }
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)

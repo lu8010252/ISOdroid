@@ -21,7 +21,14 @@ object Iso9660 {
     data class Extent(val offset: Long, val length: Long)
 
     /** The files wimboot needs from a PE image. BCD/boot.sdi may be absent. */
-    data class PeFiles(val bootWim: Extent, val bcd: Extent?, val bootSdi: Extent?)
+    data class PeFiles(
+        val bootWim: Extent,
+        val bcd: Extent?,
+        val bootSdi: Extent?,
+        /** Original WIM file name, lowercased: boot.wim, or a custom
+         *  name like HotPE's kernel.wim that the BCD points at. */
+        val wimName: String = "boot.wim"
+    )
 
     /** Which live-boot family a Linux ISO belongs to. */
     enum class LinuxKind { CASPER, LIVE, ARCH }
@@ -65,8 +72,18 @@ object Iso9660 {
     fun findPe(file: File): PeFiles? {
         val (files, multiExtent) = scanAll(file)
         if (files.isEmpty()) return null
+        // The standard name first; custom PE images rename the WIM
+        // (HotPE ships kernel.wim), so any other large .wim counts too,
+        // except install.wim, which is not a boot image.
         val wimPath = listOf("SOURCES/BOOT.WIM", "BOOT.WIM")
             .firstOrNull { (files[it]?.length ?: 0L) > MIN_BOOT_WIM }
+            ?: files.entries
+                .filter { (path, extent) ->
+                    path.endsWith(".WIM") &&
+                        !path.endsWith("INSTALL.WIM") &&
+                        extent.length > MIN_BOOT_WIM
+                }
+                .maxByOrNull { it.value.length }?.key
             ?: return null
         val bcdPath = listOf("BOOT/BCD", "EFI/MICROSOFT/BOOT/BCD")
             .firstOrNull { files.containsKey(it) }
@@ -76,7 +93,8 @@ object Iso9660 {
         return PeFiles(
             bootWim = files.getValue(wimPath),
             bcd = bcdPath?.let { files[it] },
-            bootSdi = sdiPath?.let { files[it] }
+            bootSdi = sdiPath?.let { files[it] },
+            wimName = wimPath.substringAfterLast('/').lowercase()
         )
     }
 
