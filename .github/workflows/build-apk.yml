@@ -57,7 +57,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Publishing is a convenience for testers, not part of producing the APK:
+      # a failed upload (API hiccup, expired token) must not fail the build.
+      # Only main pushes may move the shared release; no other ref does.
       - name: Publish APK to Releases
+        if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
