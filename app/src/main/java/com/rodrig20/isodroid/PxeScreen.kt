@@ -97,6 +97,12 @@ fun PxeScreen(rootManager: RootManager) {
     var running by remember { mutableStateOf(false) }
     var iscsiRunning by remember { mutableStateOf(false) }
     var iscsiBusy by remember { mutableStateOf(false) }
+    // Per-file iSCSI switches, SMB-style, for standalone sharing:
+    // only switched-on ISO/img files are shared without PXE,
+    // default off, persisted by the data layer. While PXE runs
+    // every ISO is auto-shared and its switch locks on; writable
+    // .img disks keep following their switch in both modes.
+    var iscsiShared by remember { mutableStateOf(server.iscsiSharedNames()) }
     var status by remember { mutableStateOf("") }
     var ifaceMenu by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -216,11 +222,32 @@ fun PxeScreen(rootManager: RootManager) {
         }
     }
 
+    fun toggleIscsiShare(name: String, on: Boolean) {
+        iscsiShared = if (on) iscsiShared + name else iscsiShared - name
+        iscsiBusy = true
+        scope.launch {
+            val refreshed = withContext(Dispatchers.IO) {
+                server.setIscsiShared(name, on)
+                // Live-apply to a running PXE/standalone target; the
+                // daemon re-reads iscsi.map at the next login.
+                if (running || iscsiRunning) server.refreshIscsi(currentConfig())
+                else false
+            }
+            iscsiShared = server.iscsiSharedNames()
+            if (refreshed) {
+                status = tr("iSCSI sharing updated") + " · " +
+                    tr("Connected drives may change; reconnect if needed")
+            }
+            iscsiBusy = false
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val name = server.addBootFile(uri)
                 files = server.bootFiles()
+                iscsiShared = server.iscsiSharedNames()
                 status = if (name != null) "${tr("Imported")}: $name" else tr("Import failed")
                 if (name != null && running) {
                     // The script of the running server is rebuilt, so the new
@@ -532,7 +559,7 @@ fun PxeScreen(rootManager: RootManager) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(84.dp)
+                .height(120.dp)
                 .verticalScroll(rememberScrollState())
         ) {
             files.forEach { f ->
@@ -543,24 +570,54 @@ fun PxeScreen(rootManager: RootManager) {
                         .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        f.name,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (f.name == bootFile) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1
-                    )
-                    Text(
-                        "${tr(if (f.builtIn) "Built-in" else "Custom")} · ${f.sizeLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            f.name,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (f.name == bootFile) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                        val kind = if (f.builtIn) null else server.iscsiKind(f.name)
+                        Text(
+                            "${tr(if (f.builtIn) "Built-in" else "Custom")} · ${f.sizeLabel}" +
+                                when (kind) {
+                                    "cd" -> " · iSCSI " + tr("CD drive · read-only") +
+                                        if (running) " · " + tr("auto-shared with PXE")
+                                        else ""
+                                    "disk" -> " · iSCSI " + tr("Disk · writable!")
+                                    else -> ""
+                                },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (kind == "disk" && f.name in iscsiShared) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1
+                        )
+                    }
+                    // Per-file iSCSI switch, like the SMB rows on the
+                    // main list: it decides standalone sharing. While
+                    // PXE runs every ISO is auto-shared, so an ISO
+                    // switch locks on (its stored state is untouched
+                    // and applies again once PXE stops); a writable
+                    // .img switch stays adjustable in both modes.
+                    if (!f.builtIn && server.iscsiKind(f.name) != null) {
+                        val autoWithPxe = running &&
+                            server.iscsiKind(f.name) == "cd"
+                        Switch(
+                            checked = autoWithPxe || f.name in iscsiShared,
+                            enabled = !iscsiBusy && !autoWithPxe,
+                            onCheckedChange = { on -> toggleIscsiShare(f.name, on) }
+                        )
+                    }
                     if (!f.builtIn) {
                         IconButton(
                             onClick = {
                                 server.removeBootFile(f.name)
                                 files = server.bootFiles()
+                                iscsiShared = server.iscsiSharedNames()
                                 if (bootFile == f.name) bootFile = ""
                                 if (running) {
                                     scope.launch(Dispatchers.IO) {
@@ -581,9 +638,20 @@ fun PxeScreen(rootManager: RootManager) {
             }
         }
 
-        // Standalone iSCSI sharing, like SMB: the ISOs as CD drives
-        // without starting PXE. While PXE runs it serves the same
-        // target itself, so the switch is locked on.
+        // Standalone iSCSI sharing, like SMB: the switched-on files
+        // as CD drives / writable disks without starting PXE. The
+        // master switch runs the standalone service, the per-file
+        // switches in the boot file list decide what it shares.
+        // While PXE runs it serves the same target itself and
+        // auto-shares every ISO, so the master switch locks on and
+        // the subtitle counts the PXE auto list instead.
+        // Selected files that still exist (a stale name in the
+        // preferences must not inflate the count or enable start).
+        val iscsiSelectedCount = files.count { it.name in iscsiShared }
+        val iscsiPxeCount = files.count {
+            server.iscsiKind(it.name) == "cd" ||
+                (server.iscsiKind(it.name) == "disk" && it.name in iscsiShared)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(tr("iSCSI sharing"), style = MaterialTheme.typography.labelMedium)
@@ -591,11 +659,15 @@ fun PxeScreen(rootManager: RootManager) {
                     text = when {
                         running -> tr("Running with PXE") + " · " +
                             server.localAddress(currentConfig()) + " · " +
-                            PxeServer.ISCSI_TARGET
+                            iscsiPxeCount + " " + tr("auto-shared")
+                        iscsiSelectedCount == 0 ->
+                            tr("No file selected for iSCSI") + " · " +
+                                tr("Turn on iSCSI for a boot file above")
                         iscsiRunning -> server.localAddress(currentConfig()) +
                             " · " + PxeServer.ISCSI_TARGET + " · " +
-                            server.iscsiIsoNames(currentConfig()).size + " ISO"
-                        else -> tr("Share ISOs as CD drives, no PXE needed")
+                            iscsiSelectedCount + " " + tr("shared")
+                        else -> iscsiSelectedCount + " " + tr("selected for iSCSI") +
+                            " · " + tr("Share ISOs as CD drives, no PXE needed")
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -605,13 +677,18 @@ fun PxeScreen(rootManager: RootManager) {
                 checked = running || iscsiRunning,
                 enabled = !busy && !iscsiBusy && !running,
                 onCheckedChange = { on ->
-                    iscsiBusy = true
-                    scope.launch {
-                        val out = if (on) server.startIscsi(currentConfig())
-                        else server.stopIscsi()
-                        iscsiRunning = server.iscsiIsRunning()
-                        status = out.take(80).ifBlank { server.iscsiLogTail() }
-                        iscsiBusy = false
+                    if (on && iscsiSelectedCount == 0) {
+                        status = tr("No file selected for iSCSI") + " · " +
+                            tr("Turn on iSCSI for a boot file above")
+                    } else {
+                        iscsiBusy = true
+                        scope.launch {
+                            val out = if (on) server.startIscsi(currentConfig())
+                            else server.stopIscsi()
+                            iscsiRunning = server.iscsiIsRunning()
+                            status = out.take(80).ifBlank { server.iscsiLogTail() }
+                            iscsiBusy = false
+                        }
                     }
                 }
             )
