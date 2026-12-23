@@ -256,4 +256,173 @@ class Iso9660Test {
     fun findLinux_peIsoIsNotLinux() {
         assertNull(Iso9660.findLinux(peIso()))
     }
+
+    // ---------------------------------------------------------------
+    // UDF: HotPE/NewBeePlus-shaped image, no ISO 9660 tree at all.
+    // Layout: sector 256 AVDP, 257 partition descriptor, 258 logical
+    // volume descriptor, 259 terminator; partition starts at sector
+    // 300: block 0 file set descriptor, 1 root entry, 2 root data,
+    // 3 Boot entry, 4 Boot data, 5 BCD entry, 6 boot.sdi entry,
+    // 7 HotPE entry, 8 HotPE data, 9 kernel.wim entry, file data
+    // from block 20 (sector 320).
+    // ---------------------------------------------------------------
+
+    private fun put16(bytes: ByteArray, at: Int, value: Int) {
+        bytes[at] = value.toByte()
+        bytes[at + 1] = (value shr 8).toByte()
+    }
+
+    private fun put32(bytes: ByteArray, at: Int, value: Long) {
+        for (i in 0..3) bytes[at + i] = (value shr (8 * i)).toByte()
+    }
+
+    private fun put64(bytes: ByteArray, at: Int, value: Long) {
+        for (i in 0..7) bytes[at + i] = (value shr (8 * i)).toByte()
+    }
+
+    private fun descriptor(tag: Int): ByteArray {
+        val bytes = ByteArray(sector)
+        put16(bytes, 0, tag)
+        return bytes
+    }
+
+    /** File entry whose data is one short allocation descriptor. */
+    private fun udfEntry(infoLength: Long, dataBlock: Long, directory: Boolean): ByteArray {
+        val bytes = descriptor(261)
+        put16(bytes, 20, 4) // ICB strategy type
+        bytes[27] = if (directory) 4 else 5 // file type in the ICB tag
+        put64(bytes, 56, infoLength)
+        put32(bytes, 172, 8) // allocation descriptors length
+        put32(bytes, 176, infoLength) // short AD: length, then block
+        put32(bytes, 180, dataBlock)
+        return bytes
+    }
+
+    /** File identifier descriptor with an 8-bit d-string name. */
+    private fun fid(name: String, icbBlock: Long, directory: Boolean, parent: Boolean = false): ByteArray {
+        val nameBytes = byteArrayOf(8) + name.toByteArray(Charsets.UTF_8)
+        val size = (38 + nameBytes.size + 3) and 3.inv()
+        val bytes = ByteArray(size)
+        put16(bytes, 0, 257)
+        var characteristics = 0
+        if (directory) characteristics = characteristics or 0x02
+        if (parent) characteristics = characteristics or 0x08
+        bytes[18] = characteristics.toByte()
+        bytes[19] = nameBytes.size.toByte()
+        put32(bytes, 20, sector.toLong()) // ICB long_ad: length, block, partRef
+        put32(bytes, 24, icbBlock)
+        put16(bytes, 28, 0)
+        nameBytes.copyInto(bytes, 38)
+        return bytes
+    }
+
+    private fun udfDir(vararg fids: ByteArray): ByteArray {
+        val bytes = ByteArray(sector)
+        var at = 0
+        for (fid in fids) {
+            fid.copyInto(bytes, at)
+            at += fid.size
+        }
+        return bytes
+    }
+
+    private fun udfPeIso(kernelWimExtents: Int = 1): File {
+        val file = File.createTempFile("udfpe", ".iso")
+        file.deleteOnExit()
+        val wimLength = 20L * 1024 * 1024
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.setLength(400L * sector + wimLength)
+            fun write(sectorNumber: Long, bytes: ByteArray) {
+                raf.seek(sectorNumber * sector)
+                raf.write(bytes)
+            }
+            val avdp = descriptor(2)
+            put32(avdp, 16, 3L * sector) // main VDS extent: length, location
+            put32(avdp, 20, 257)
+            write(256, avdp)
+            val partition = descriptor(5)
+            put16(partition, 22, 0) // partition number
+            put32(partition, 188, 300) // starting location
+            put32(partition, 192, 100000) // partition length
+            write(257, partition)
+            val lvd = descriptor(6)
+            put32(lvd, 212, sector.toLong()) // logical block size
+            put32(lvd, 248, sector.toLong()) // FSD long_ad: length, block, partRef
+            put32(lvd, 252, 0)
+            put16(lvd, 256, 0)
+            put32(lvd, 264, 6) // partition maps length
+            put32(lvd, 268, 1) // number of partition maps
+            lvd[440] = 1 // type 1 map, length 6, partition number 0
+            lvd[441] = 6
+            put16(lvd, 444, 0)
+            write(258, lvd)
+            write(259, descriptor(8))
+            val fsd = descriptor(256)
+            put32(fsd, 400, sector.toLong()) // root ICB long_ad
+            put32(fsd, 404, 1)
+            put16(fsd, 408, 0)
+            write(300, fsd)
+            val rootData = udfDir(
+                fid("", 1, directory = true, parent = true),
+                fid("Boot", 3, directory = true),
+                fid("HotPE", 7, directory = true)
+            )
+            write(301, udfEntry(rootData.size.toLong(), 2, directory = true))
+            write(302, rootData)
+            val bootData = udfDir(
+                fid("", 1, directory = true, parent = true),
+                fid("BCD", 5, directory = false),
+                fid("boot.sdi", 6, directory = false)
+            )
+            write(303, udfEntry(bootData.size.toLong(), 4, directory = true))
+            write(304, bootData)
+            write(305, udfEntry(8192, 30, directory = false))
+            write(306, udfEntry(3L * 1024 * 1024, 40, directory = false))
+            val hotpeData = udfDir(
+                fid("", 1, directory = true, parent = true),
+                fid("kernel.wim", 9, directory = false)
+            )
+            write(307, udfEntry(hotpeData.size.toLong(), 8, directory = true))
+            write(308, hotpeData)
+            if (kernelWimExtents == 1) {
+                write(309, udfEntry(wimLength, 20, directory = false))
+            } else {
+                // Two short ADs: a split WIM must fall back.
+                val entry = descriptor(261)
+                put16(entry, 20, 4)
+                entry[27] = 5
+                put64(entry, 56, wimLength)
+                put32(entry, 172, 16)
+                put32(entry, 176, wimLength / 2)
+                put32(entry, 180, 20)
+                put32(entry, 184, wimLength / 2)
+                put32(entry, 188, 6000)
+                write(309, entry)
+            }
+        }
+        return file
+    }
+
+    @Test
+    fun scan_udfOnlyPeImage() {
+        val files = Iso9660.scan(udfPeIso())
+        assertEquals(Iso9660.Extent(320L * sector, 20L * 1024 * 1024), files["HOTPE/KERNEL.WIM"])
+        assertEquals(Iso9660.Extent(330L * sector, 8192), files["BOOT/BCD"])
+        assertEquals(Iso9660.Extent(340L * sector, 3L * 1024 * 1024), files["BOOT/BOOT.SDI"])
+    }
+
+    @Test
+    fun findPe_udfKernelWim() {
+        val pe = Iso9660.findPe(udfPeIso())
+        assertNotNull(pe)
+        assertEquals("kernel.wim", pe?.wimName)
+        assertEquals(320L * sector, pe?.bootWim?.offset)
+        assertEquals(330L * sector, pe?.bcd?.offset)
+        assertEquals(340L * sector, pe?.bootSdi?.offset)
+    }
+
+    @Test
+    fun findPe_udfSplitWimFallsBack() {
+        assertNull(Iso9660.findPe(udfPeIso(kernelWimExtents = 2)))
+    }
 }

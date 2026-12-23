@@ -12,9 +12,12 @@ import java.io.RandomAccessFile
  * The Joliet supplementary descriptor is preferred when present: the
  * primary tree truncates names to 8.3 (FILESYSTEM.SQUASHFS does not
  * survive it), while Joliet carries the real names. PE images carry
- * the same names in both trees. No Rock Ridge. Anything unexpected
- * makes the scan return an empty map and the caller falls back to
- * booting the ISO as it is.
+ * the same names in both trees. No Rock Ridge. Some PE images are
+ * UDF-only (HotPE, NewBeePlus: no usable ISO 9660 tree at all), so a
+ * minimal read-only UDF scan runs as well and the two maps merge,
+ * ISO 9660 winning on conflicts. Anything unexpected makes the scan
+ * return an empty map and the caller falls back to booting the ISO
+ * as it is.
  */
 object Iso9660 {
     /** Where one file lives inside the ISO: byte offset and length. */
@@ -149,8 +152,24 @@ object Iso9660 {
         )
     }
 
-    /** The file map plus the paths that are split over several extents. */
+    /**
+     * The file map plus the paths that are split over several extents.
+     * ISO 9660 and UDF scans merge, ISO 9660 winning on conflicts: a
+     * Joliet Linux image keeps its exact names, while a UDF-only PE
+     * image is found through UDF alone.
+     */
     private fun scanAll(file: File): Pair<Map<String, Extent>, Set<String>> {
+        val iso = scanIso9660(file)
+        val udf = scanUdf(file)
+        if (udf.first.isEmpty()) return iso
+        if (iso.first.isEmpty()) return udf
+        val files = LinkedHashMap(udf.first)
+        files.putAll(iso.first)
+        val multi = (udf.second - iso.first.keys) + iso.second
+        return files to multi
+    }
+
+    private fun scanIso9660(file: File): Pair<Map<String, Extent>, Set<String>> {
         return try {
             RandomAccessFile(file, "r").use { raf ->
                 if (raf.length() < PVD_OFFSET + SECTOR) return emptyMap<String, Extent>() to emptySet()
@@ -265,6 +284,277 @@ object Iso9660 {
                 // keep the first, findPe rejects those paths anyway.
                 files.putIfAbsent(path, Extent(record.extentLba * SECTOR, record.length))
             }
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // Minimal read-only UDF (ECMA-167), enough to list the files of a
+    // UDF 1.02 image: anchor volume descriptor pointer, main volume
+    // descriptor sequence, one physical partition, file set, then the
+    // directory tree. No VAT, sparing or metadata partitions (UDF
+    // 2.50+); those return an empty map and the caller falls back.
+    // ----------------------------------------------------------------
+
+    private const val UDF_MAX_FILES = 20000
+    private const val UDF_MAX_VDS_BLOCKS = 256
+
+    /** A UDF allocation descriptor resolved to a byte range. */
+    private data class UdfExtent(val offset: Long, val length: Long, val recorded: Boolean)
+
+    /** A parsed UDF file entry: its data extents and total size. */
+    private class UdfEntry(
+        val extents: List<UdfExtent>,
+        val infoLength: Long,
+        val multiExtent: Boolean,
+        val embeddedOffset: Long // >= 0 when the data sits inside the entry
+    )
+
+    private fun scanUdf(file: File): Pair<Map<String, Extent>, Set<String>> {
+        val empty = emptyMap<String, Extent>() to emptySet<String>()
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLength = raf.length()
+                if (fileLength < 257 * SECTOR) return empty
+                // Anchor volume descriptor pointer at sector 256; its
+                // main volume descriptor sequence extent follows.
+                val avdp = readBlock(raf, 256) ?: return empty
+                if (u16le(avdp, 0) != 2) return empty
+                val vdsLength = u32le(avdp, 16)
+                val vdsLocation = u32le(avdp, 20)
+                if (vdsLength <= 0 || vdsLength > UDF_MAX_VDS_BLOCKS * SECTOR) return empty
+
+                // Partition number -> starting sector, from partition
+                // descriptors; the logical volume descriptor carries
+                // the file set location and the partition maps.
+                val partitionStarts = HashMap<Int, Long>()
+                var fsdBlock = -1L
+                var fsdPartRef = -1
+                var partitionMap = emptyList<Int>() // partRef index -> partition number
+                var block = vdsLocation
+                val vdsEnd = vdsLocation + vdsLength / SECTOR
+                while (block < vdsEnd) {
+                    val desc = readBlock(raf, block) ?: break
+                    when (u16le(desc, 0)) {
+                        5 -> { // Partition descriptor
+                            val number = u16le(desc, 22)
+                            partitionStarts[number] = u32le(desc, 188)
+                        }
+                        6 -> { // Logical volume descriptor
+                            if (u32le(desc, 212) != SECTOR) return empty
+                            // Logical volume contents use: long_ad of
+                            // the file set descriptor sequence.
+                            fsdBlock = u32le(desc, 252)
+                            fsdPartRef = u16le(desc, 256)
+                            val mapLength = u32le(desc, 264).toInt()
+                            val mapCount = u32le(desc, 268).toInt()
+                            if (mapCount < 0 || mapCount > 16) return empty
+                            val maps = ArrayList<Int>()
+                            var at = 440
+                            repeat(mapCount) {
+                                if (at + 6 > desc.size) return empty
+                                // Only type 1 (physical) maps; a type 2
+                                // map is a VAT/sparing/metadata
+                                // partition, which is not read here.
+                                if (desc[at].toInt() != 1) return empty
+                                maps.add(u16le(desc, at + 4))
+                                at += desc[at + 1].toInt() and 0xff
+                            }
+                            if (mapLength < 0) return empty
+                            partitionMap = maps
+                        }
+                        8 -> break // Terminating descriptor
+                    }
+                    block++
+                }
+                if (fsdBlock < 0 || partitionMap.isEmpty()) return empty
+
+                fun partitionStart(partRef: Int): Long? =
+                    partitionMap.getOrNull(partRef)?.let { partitionStarts[it] }
+
+                // File set descriptor: root directory ICB at 400.
+                val fsdStart = partitionStart(fsdPartRef) ?: return empty
+                val fsd = readBlock(raf, fsdStart + fsdBlock) ?: return empty
+                if (u16le(fsd, 0) != 256) return empty
+                val rootBlock = u32le(fsd, 404)
+                val rootPartRef = u16le(fsd, 408)
+
+                val files = LinkedHashMap<String, Extent>()
+                val multiExtent = HashSet<String>()
+                val visited = HashSet<Long>()
+                fun readEntry(partRef: Int, logicalBlock: Long): UdfEntry? {
+                    val start = partitionStart(partRef) ?: return null
+                    val sector = start + logicalBlock
+                    val bytes = readBlock(raf, sector) ?: return null
+                    // File entry only; an extended file entry (266,
+                    // UDF 2.50) is not read.
+                    if (u16le(bytes, 0) != 261) return null
+                    val strategy = u16le(bytes, 20)
+                    if (strategy != 4 && strategy != 4096) return null
+                    val flags = u16le(bytes, 34)
+                    val infoLength = u64le(bytes, 56)
+                    if (infoLength < 0) return null
+                    val eaLength = u32le(bytes, 168).toInt()
+                    val adLength = u32le(bytes, 172).toInt()
+                    val adStart = 176 + eaLength
+                    if (eaLength < 0 || adLength < 0 ||
+                        adStart + adLength > bytes.size
+                    ) return null
+                    if (flags and 0x07 == 3) {
+                        // Embedded data, right after the extended
+                        // attributes inside this very block.
+                        return UdfEntry(
+                            emptyList(), infoLength, false,
+                            sector * SECTOR + adStart
+                        )
+                    }
+                    val extents = ArrayList<UdfExtent>()
+                    var multi = false
+                    var at = adStart
+                    val adEnd = adStart + adLength
+                    while (at < adEnd) {
+                        val rawLength: Long
+                        val extentSector: Long
+                        when (flags and 0x07) {
+                            0 -> { // Short allocation descriptor
+                                if (at + 8 > adEnd) return null
+                                rawLength = u32le(bytes, at)
+                                extentSector = start + u32le(bytes, at + 4)
+                                at += 8
+                            }
+                            1 -> { // Long allocation descriptor
+                                if (at + 16 > adEnd) return null
+                                rawLength = u32le(bytes, at)
+                                val ref = u16le(bytes, at + 8)
+                                val refStart = partitionStart(ref) ?: return null
+                                extentSector = refStart + u32le(bytes, at + 4)
+                                at += 16
+                            }
+                            2 -> { // Extended allocation descriptor
+                                if (at + 20 > adEnd) return null
+                                rawLength = u32le(bytes, at)
+                                val ref = u16le(bytes, at + 16)
+                                val refStart = partitionStart(ref) ?: return null
+                                extentSector = refStart + u32le(bytes, at + 12)
+                                at += 20
+                            }
+                            else -> return null
+                        }
+                        val type = (rawLength shr 30).toInt()
+                        val length = rawLength and 0x3fffffffL
+                        if (length == 0L) continue
+                        when (type) {
+                            // 0: recorded and allocated. 1/2: holes,
+                            // the bytes are not all in the image.
+                            0 -> extents.add(UdfExtent(extentSector * SECTOR, length, true))
+                            1, 2 -> {
+                                extents.add(UdfExtent(extentSector * SECTOR, length, false))
+                                multi = true
+                            }
+                            // 3: the allocation descriptors continue
+                            // in another block; not followed, and the
+                            // file counts as split either way.
+                            else -> multi = true
+                        }
+                    }
+                    if (extents.size > 1) multi = true
+                    if (extents.size == 1 && extents[0].length < infoLength) multi = true
+                    return UdfEntry(extents, infoLength, multi, -1)
+                }
+
+                fun directoryBytes(entry: UdfEntry): ByteArray? {
+                    if (entry.infoLength <= 0 || entry.infoLength > MAX_DIR_BYTES) return null
+                    if (entry.embeddedOffset >= 0) {
+                        if (entry.embeddedOffset + entry.infoLength > fileLength) return null
+                        val bytes = ByteArray(entry.infoLength.toInt())
+                        raf.seek(entry.embeddedOffset)
+                        raf.readFully(bytes)
+                        return bytes
+                    }
+                    val bytes = ByteArray(entry.infoLength.toInt())
+                    var filled = 0
+                    for (extent in entry.extents) {
+                        if (!extent.recorded) return null
+                        val take = minOf(extent.length, entry.infoLength - filled)
+                        if (take <= 0) break
+                        if (extent.offset + take > fileLength) return null
+                        raf.seek(extent.offset)
+                        raf.readFully(bytes, filled, take.toInt())
+                        filled += take.toInt()
+                    }
+                    return if (filled.toLong() == entry.infoLength) bytes else null
+                }
+
+                fun walkUdf(partRef: Int, logicalBlock: Long, prefix: String, depth: Int) {
+                    if (depth > MAX_DEPTH || files.size > UDF_MAX_FILES) return
+                    val start = partitionStart(partRef) ?: return
+                    if (!visited.add(start + logicalBlock)) return
+                    val entry = readEntry(partRef, logicalBlock) ?: return
+                    val bytes = directoryBytes(entry) ?: return
+                    var at = 0
+                    while (at + 38 <= bytes.size) {
+                        // File identifier descriptor.
+                        if (u16le(bytes, at) != 257) return
+                        val characteristics = bytes[at + 18].toInt() and 0xff
+                        val nameLength = bytes[at + 19].toInt() and 0xff
+                        val icbBlock = u32le(bytes, at + 24)
+                        val icbPartRef = u16le(bytes, at + 28)
+                        val implLength = u16le(bytes, at + 36)
+                        val nameAt = at + 38 + implLength
+                        val recordLength = (38 + implLength + nameLength + 3) and 3.inv()
+                        if (recordLength <= 0 || at + recordLength > bytes.size) return
+                        at += recordLength
+                        // Parent (..) and deleted entries are skipped.
+                        if (characteristics and 0x08 != 0) continue
+                        if (characteristics and 0x04 != 0) continue
+                        val name = decodeUdfName(bytes, nameAt, nameLength)
+                            ?.uppercase() ?: continue
+                        if (name.isEmpty() || name == "." || name == "..") continue
+                        val path = if (prefix.isEmpty()) name else "$prefix/$name"
+                        if (characteristics and 0x02 != 0) {
+                            walkUdf(icbPartRef, icbBlock, path, depth + 1)
+                        } else {
+                            val fileEntry = readEntry(icbPartRef, icbBlock) ?: continue
+                            val extent = when {
+                                fileEntry.embeddedOffset >= 0 ->
+                                    Extent(fileEntry.embeddedOffset, fileEntry.infoLength)
+                                fileEntry.extents.isNotEmpty() ->
+                                    Extent(fileEntry.extents[0].offset, fileEntry.infoLength)
+                                else -> Extent(0, fileEntry.infoLength)
+                            }
+                            if (fileEntry.multiExtent) multiExtent.add(path)
+                            files.putIfAbsent(path, extent)
+                        }
+                    }
+                }
+                walkUdf(rootPartRef, rootBlock, "", 0)
+                files to multiExtent
+            }
+        } catch (e: Exception) {
+            empty
+        }
+    }
+
+    private fun readBlock(raf: RandomAccessFile, sector: Long): ByteArray? {
+        if (sector < 0 || (sector + 1) * SECTOR > raf.length()) return null
+        val bytes = ByteArray(SECTOR.toInt())
+        raf.seek(sector * SECTOR)
+        raf.readFully(bytes)
+        return bytes
+    }
+
+    private fun u16le(bytes: ByteArray, at: Int): Int =
+        (bytes[at].toInt() and 0xff) or ((bytes[at + 1].toInt() and 0xff) shl 8)
+
+    private fun u64le(bytes: ByteArray, at: Int): Long =
+        u32le(bytes, at) or (u32le(bytes, at + 4) shl 32)
+
+    /** UDF d-string: compression ID 8 (8-bit) or 16 (UTF-16BE). */
+    private fun decodeUdfName(bytes: ByteArray, at: Int, length: Int): String? {
+        if (length <= 0 || at + length > bytes.size) return null
+        return when (bytes[at].toInt() and 0xff) {
+            8 -> String(bytes, at + 1, length - 1, Charsets.UTF_8)
+            16 -> String(bytes, at + 1, length - 1, Charsets.UTF_16BE)
+            else -> null
         }
     }
 }
