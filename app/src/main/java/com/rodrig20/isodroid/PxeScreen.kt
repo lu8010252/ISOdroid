@@ -513,7 +513,7 @@ fun PxeScreen(rootManager: RootManager) {
                         iscsiRunning -> server.localAddress(currentConfig()) +
                             " · " + PxeServer.ISCSI_TARGET + " · " +
                             iscsiSelectedCount + " " + tr("shared")
-                        else -> iscsiSelectedCount + " " + tr("selected for iSCSI") +
+                        else -> iscsiSelectedCount.toString() + " " + tr("selected for iSCSI") +
                             " · " + tr("Share ISOs as CD drives, no PXE needed")
                     },
                     style = MaterialTheme.typography.labelSmall,

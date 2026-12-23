@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,6 +40,7 @@ import com.rodrig20.isodroid.network.SmbShare
  * toggle; the SMB code carries the share name, the iSCSI code the
  * address, port and target as text.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShareQrDialog(rootManager: RootManager, onDismiss: () -> Unit) {
     val context = LocalContext.current
