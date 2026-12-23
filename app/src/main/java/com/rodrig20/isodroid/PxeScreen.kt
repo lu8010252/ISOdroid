@@ -8,6 +8,7 @@ import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +64,11 @@ import com.rodrig20.isodroid.manager.RootManager
 import com.rodrig20.isodroid.network.PxeConfig
 import com.rodrig20.isodroid.network.PxeKeepAliveService
 import com.rodrig20.isodroid.network.PxeServer
+import com.rodrig20.isodroid.network.SmbConfig
+import com.rodrig20.isodroid.network.SmbManager
+import com.rodrig20.isodroid.network.SmbSettingsRepository
+import com.rodrig20.isodroid.network.SmbShare
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -69,7 +76,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * PXE server page, laid out to fit one screen without vertical scrolling.
+ * PXE server page: configuration, boot files, iSCSI sharing, connected
+ * clients and Wake-on-LAN. The column scrolls - with the client and wake
+ * sections it no longer fits one screen.
  * Backed by the Rust netboot helper shipped in jniLibs.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,6 +106,21 @@ fun PxeScreen(rootManager: RootManager) {
     var logDialog by remember { mutableStateOf(false) }
     var logText by remember { mutableStateOf("") }
     var diagMode by remember { mutableStateOf(false) }
+    // Clients / Wake-on-LAN / QR sharing. Client rows are mapped into a
+    // local type so this file does not depend on where the data layer
+    // declares its ClientInfo class.
+    var clients by remember { mutableStateOf<List<ClientRow>>(emptyList()) }
+    var seenMacs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var savedMacs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var wolMac by remember { mutableStateOf("") }
+    var wolStatus by remember { mutableStateOf("") }
+    var wolBusy by remember { mutableStateOf(false) }
+    var qrKind by remember { mutableStateOf<String?>(null) } // "smb" or "iscsi"
+    var smbQrIp by remember { mutableStateOf("") }
+    var smbSharePick by remember { mutableStateOf<String?>(null) }
+    val smbRepo = remember { SmbSettingsRepository(context) }
+    val smbManager = remember { SmbManager(context, rootManager) }
+    val smbConfig by smbRepo.configFlow.collectAsState(initial = SmbConfig())
     val scope = rememberCoroutineScope()
 
     val notifPermission = rememberLauncherForActivityResult(
@@ -110,6 +134,87 @@ fun PxeScreen(rootManager: RootManager) {
         bootFile = bootFile,
         script = script
     )
+
+    // All data-layer calls run on IO inside a coroutine, so they work
+    // whether the PxeServer client/WoL methods end up suspend or plain.
+    suspend fun refreshClients() {
+        try {
+            val (rows, seen, savedList) = withContext(Dispatchers.IO) {
+                Triple(
+                    server.clients().map {
+                        ClientRow(
+                            it.mac.ifBlank { null },
+                            it.ip.ifBlank { null },
+                            listOf(it.downloadFile, it.iscsiLuns, it.bootFile)
+                                .firstOrNull { f -> f.isNotBlank() } ?: "",
+                            if (it.downloadMBps > 0) "%.1f MB/s".format(it.downloadMBps)
+                            else null
+                        )
+                    },
+                    server.seenMacs(),
+                    server.savedWolMacs()
+                )
+            }
+            clients = rows
+            seenMacs = seen
+            savedMacs = savedList
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Transient data-layer failure: keep the last list on screen
+            // instead of killing the status polling loop.
+        }
+    }
+
+    fun wake(macRaw: String) {
+        val mac = normalizeMac(macRaw)
+        if (mac == null) {
+            wolStatus = tr("Invalid MAC address")
+            return
+        }
+        wolMac = mac
+        wolBusy = true
+        scope.launch {
+            val ok = try {
+                withContext(Dispatchers.IO) { server.wakeOnLan(mac) }
+            } catch (e: Exception) {
+                false
+            }
+            wolBusy = false
+            wolStatus = if (ok) tr("Wake packet sent") + " · " + mac
+            else tr("Wake failed")
+            refreshClients()
+        }
+    }
+
+    fun saveWolMac() {
+        val mac = normalizeMac(wolMac)
+        if (mac == null) {
+            wolStatus = tr("Invalid MAC address")
+            return
+        }
+        wolMac = mac
+        scope.launch {
+            val ok = try {
+                withContext(Dispatchers.IO) { server.saveWolMac(mac) }
+            } catch (e: Exception) {
+                false
+            }
+            wolStatus = tr(if (ok) "MAC saved" else "Could not save MAC")
+            refreshClients()
+        }
+    }
+
+    fun removeWolMac(mac: String) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { server.removeWolMac(mac) }
+            } catch (e: Exception) {
+                // The refresh below shows whatever is actually stored.
+            }
+            refreshClients()
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -139,6 +244,20 @@ fun PxeScreen(rootManager: RootManager) {
         running = server.isRunning()
         iscsiRunning = server.iscsiIsRunning()
         status = if (replaced) tr("Menu updated") else server.logTail()
+        refreshClients()
+    }
+
+    // The SMB QR code uses the address the SMB server itself reports
+    // (same source as the main list), fetched when the dialog opens.
+    LaunchedEffect(qrKind) {
+        if (qrKind == "smb") {
+            smbQrIp = try {
+                smbManager.localAddresses().firstOrNull()
+                    ?.substringBefore(' ').orEmpty()
+            } catch (e: Exception) {
+                ""
+            }
+        }
     }
 
     // Keep the display on while the server runs. With the screen dark the
@@ -162,9 +281,76 @@ fun PxeScreen(rootManager: RootManager) {
             running = r
             iscsiRunning = server.iscsiIsRunning()
             status = tail
+            refreshClients()
             // Do not leave the wake/wifi locks held if the daemon died.
             if (!r) PxeKeepAliveService.stop(context)
         }
+    }
+
+    if (qrKind != null) {
+        val isSmb = qrKind == "smb"
+        // Share names as the SMB server exports them (sanitized); the
+        // first share is the default, chips switch when there are several.
+        val shares = smbConfig.shares
+            .map { SmbShare.sanitizeName(it.name) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val share = smbSharePick?.takeIf { it in shares } ?: shares.firstOrNull()
+        val ip = if (isSmb) smbQrIp.ifBlank { server.localAddress(currentConfig()) }
+        else server.localAddress(currentConfig())
+        val content = when {
+            ip.isBlank() -> null
+            isSmb -> "smb://" + ip +
+                (share?.let { "/" + it.replace(" ", "%20") } ?: "")
+            else -> "iSCSI\n" + ip + ":" + PxeServer.ISCSI_PORT +
+                "\n" + PxeServer.ISCSI_TARGET
+        }
+        AlertDialog(
+            onDismissRequest = { qrKind = null },
+            title = { Text(tr(if (isSmb) "SMB QR code" else "iSCSI QR code")) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (content == null) {
+                        Text(tr("No IP address yet"), style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        QrCodeView(content, Modifier.size(220.dp))
+                        Spacer(Modifier.height(8.dp))
+                        Text(content, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (isSmb && shares.size > 1) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            shares.forEach { name ->
+                                FilterChip(
+                                    selected = name == share,
+                                    onClick = { smbSharePick = name },
+                                    label = {
+                                        Text(name, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    if (isSmb && shares.isEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            tr("No SMB share yet; the code opens the server root"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { qrKind = null }) { Text(tr("Done")) }
+            }
+        )
     }
 
     if (logDialog) {
@@ -234,7 +420,10 @@ fun PxeScreen(rootManager: RootManager) {
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 6.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         StatusLine(
@@ -428,6 +617,182 @@ fun PxeScreen(rootManager: RootManager) {
             )
         }
 
+        // QR codes for the two sharing addresses. SMB lives on the main
+        // list, but its address is shown here too so both codes sit in
+        // one place next to the iSCSI switch.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { qrKind = "smb" },
+                modifier = Modifier.weight(1f)
+            ) { Text(tr("SMB QR code"), style = MaterialTheme.typography.labelMedium) }
+            OutlinedButton(
+                onClick = { qrKind = "iscsi" },
+                modifier = Modifier.weight(1f)
+            ) { Text(tr("iSCSI QR code"), style = MaterialTheme.typography.labelMedium) }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                tr("Clients"),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f)
+            )
+            if (clients.isNotEmpty()) {
+                Text(
+                    clients.size.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (clients.isEmpty()) {
+            Text(
+                tr("No clients yet"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                clients.take(8).forEach { client ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                client.mac?.takeIf { it.isNotBlank() }
+                                    ?: client.ip?.takeIf { it.isNotBlank() }
+                                    ?: "—",
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1
+                            )
+                            val detail = listOfNotNull(
+                                client.ip?.takeIf { it.isNotBlank() && it != client.mac },
+                                client.activity.takeIf { it.isNotBlank() }
+                            ).joinToString(" · ")
+                            if (detail.isNotEmpty()) {
+                                Text(
+                                    detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        client.speedLabel?.takeIf { it.isNotBlank() }?.let { speed ->
+                            Text(
+                                speed,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                if (clients.size > 8) {
+                    Text(
+                        "+" + (clients.size - 8),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        Text(tr("Wake-on-LAN"), style = MaterialTheme.typography.labelMedium)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = wolMac,
+                onValueChange = { wolMac = it },
+                label = { Text(tr("MAC address"), style = MaterialTheme.typography.labelSmall) },
+                placeholder = {
+                    Text("AA:BB:CC:DD:EE:FF", style = MaterialTheme.typography.labelSmall)
+                },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall
+            )
+            Button(
+                onClick = { wake(wolMac) },
+                enabled = !wolBusy && wolMac.isNotBlank()
+            ) { Text(tr("Wake"), style = MaterialTheme.typography.labelMedium) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = { saveWolMac() },
+                enabled = !wolBusy && wolMac.isNotBlank()
+            ) { Text(tr("Save MAC"), style = MaterialTheme.typography.labelSmall) }
+            if (wolStatus.isNotEmpty()) {
+                Text(
+                    wolStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+        }
+        if (savedMacs.isNotEmpty()) {
+            Text(
+                tr("Saved MACs") + " · " + tr("Tap a saved MAC to wake it"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Column {
+                savedMacs.forEach { mac ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !wolBusy) { wake(mac) }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            mac,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1
+                        )
+                        IconButton(
+                            onClick = { removeWolMac(mac) },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = tr("Remove"),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val seenOnly = seenMacs
+            .filter { seen -> savedMacs.none { it.equals(seen, ignoreCase = true) } }
+            .distinctBy { it.uppercase() }
+        if (seenOnly.isNotEmpty()) {
+            Text(
+                tr("Seen clients"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                seenOnly.forEach { mac ->
+                    OutlinedButton(
+                        onClick = { wake(mac) },
+                        enabled = !wolBusy
+                    ) {
+                        Text(mac, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
@@ -464,4 +829,28 @@ fun PxeScreen(rootManager: RootManager) {
         }
         Spacer(Modifier.height(2.dp))
     }
+}
+
+/** UI copy of the data layer's client record (see refreshClients). */
+private data class ClientRow(
+    val mac: String?,
+    val ip: String?,
+    val activity: String,
+    val speedLabel: String?
+)
+
+/**
+ * Accepts AA:BB:CC:DD:EE:FF, AA-BB-..., AA.BB... or bare AABBCCDDEEFF and
+ * returns the canonical upper-case colon form, or null when invalid.
+ */
+private fun normalizeMac(raw: String): String? {
+    val hex = raw.trim()
+        .replace(":", "")
+        .replace("-", "")
+        .replace(".", "")
+        .replace(" ", "")
+    if (hex.length != 12 || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
+        return null
+    }
+    return hex.uppercase().chunked(2).joinToString(":")
 }

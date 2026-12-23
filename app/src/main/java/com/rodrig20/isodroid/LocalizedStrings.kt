@@ -206,7 +206,26 @@ private val ZH = mapOf(
     "Diagnostics" to "诊断",
     "All interfaces" to "全部接口",
     "Menu updated" to "菜单已更新",
-    "If the PC does not boot, check the router for AP isolation and try the full DHCP mode." to "如果电脑无法启动，请检查路由器是否开启了 AP/客户端隔离，并尝试「完整 DHCP」模式。"
+    "If the PC does not boot, check the router for AP isolation and try the full DHCP mode." to "如果电脑无法启动，请检查路由器是否开启了 AP/客户端隔离，并尝试「完整 DHCP」模式。",
+    "Clients" to "客户端",
+    "No clients yet" to "还没有客户端连接",
+    "Wake-on-LAN" to "网络唤醒",
+    "MAC address" to "MAC 地址",
+    "Wake" to "唤醒",
+    "Save MAC" to "保存 MAC",
+    "Saved MACs" to "已保存的 MAC",
+    "Tap a saved MAC to wake it" to "点已保存的 MAC 即可唤醒",
+    "Seen clients" to "见过的客户端",
+    "Invalid MAC address" to "MAC 地址无效",
+    "Wake packet sent" to "唤醒包已发送",
+    "Wake failed" to "唤醒失败",
+    "MAC saved" to "MAC 已保存",
+    "Could not save MAC" to "MAC 保存失败",
+    "SMB QR code" to "SMB 二维码",
+    "iSCSI QR code" to "iSCSI 二维码",
+    "No IP address yet" to "还没有 IP 地址",
+    "No SMB share yet; the code opens the server root" to "还没有 SMB 共享，二维码打开的是服务器根目录",
+    "Text too long for a QR code" to "内容太长，无法生成二维码"
 )
 
 /** Translate a UI label when the device language is Chinese. */

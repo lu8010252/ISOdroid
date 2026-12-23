@@ -10,7 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 
 /** Escape a value so it stays one literal shell argument. */
@@ -47,6 +51,39 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     }
 
+    /**
+     * One computer the server has seen, merged from the daemon log,
+     * the ARP table and the live TCP connections (see [clients]).
+     * Fields the log cannot attribute stay empty: in proxy DHCP mode
+     * the router assigns the address, so [ip] only appears once the
+     * client talks TFTP/iSCSI or the ARP table knows it, and the HTTP
+     * log lines carry no client address at all, so [downloadFile] and
+     * [downloadMBps] are attached to the most recently active client.
+     */
+    data class ClientInfo(
+        val mac: String,
+        val ip: String,
+        /** PXE architecture code as text ("0" BIOS, "7" x64 UEFI), "" if unknown. */
+        val arch: String,
+        /** Boot file the DHCP answer offered / the client fetched by TFTP. */
+        val bootFile: String,
+        /** Last file served over HTTP, e.g. "/pe0/boot.wim". */
+        val downloadFile: String,
+        /**
+         * Speed of that HTTP transfer in MiB/s as the daemon logs it.
+         * Only sampled every 1000 requests, so a one-shot wimboot
+         * download reports 0.0; treat 0.0 as "unknown", not "stalled".
+         */
+        val downloadMBps: Double,
+        val iscsiInitiator: String,
+        /** LUN list of the target as logged at login, e.g. "0=HotPE.iso". */
+        val iscsiLuns: String,
+        val iscsiConnected: Boolean,
+        val httpConnected: Boolean,
+        /** Last raw daemon log line that mentioned this client. */
+        val lastEvent: String
+    )
+
     companion object {
         /** Built-in loaders shipped in assets/pxe (no runtime download needed). */
         val LOADERS = listOf("ipxe-x86_64.efi", "ipxe-arm64.efi", "undionly.kpxe", "wimboot")
@@ -68,6 +105,22 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         const val ISCSI_TARGET = "iqn.2026-12.isodroid:iso"
         /** A BCD store is tens of KiB; anything bigger is not one. */
         private const val MAX_BCD_BYTES = 1024L * 1024
+
+        /**
+         * BIOS drive the PE script hooks the iSCSI CD on. Not 0x80
+         * (the local disk the menu's exit entry boots) and not 0xe0
+         * (the CD drive the wimboot fallback sanboots the ISO on,
+         * which would then collide with the hook). The number only
+         * matters for INT 13h before Windows starts; the PE finds
+         * the drive through the iBFT and its SCSI device type.
+         */
+        private const val ISCSI_HOOK_DRIVE = "0x81"
+
+        /** SharedPreferences file for Wake-on-LAN / seen client MACs. */
+        private const val WOL_PREFS = "isodroid_wol"
+        private const val KEY_WOL_MACS = "wol_macs"
+        private const val KEY_SEEN_MACS = "seen_macs"
+        private const val MAX_SAVED_MACS = 32
     }
 
     /** Private folder holding user-imported boot files, persisted across restarts. */
@@ -277,6 +330,381 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     fun localAddress(cfg: PxeConfig = loadConfig()): String = address(cfg.iface)?.ip.orEmpty()
 
+    // ---- Client list (daemon log + ARP + live TCP) ----
+
+    /**
+     * The computers the server has seen, most recently active first.
+     *
+     * There is no daemon status API, so this merges what exists: the
+     * DHCP/TFTP/HTTP/iSCSI lines of the daemon log (PXE log, plus the
+     * standalone iSCSI log; the two never run at once), the ARP table
+     * to join a MAC to an address, and /proc/net/tcp for who is
+     * connected to the HTTP/iSCSI port right now. Known limits of
+     * the log format: no timestamps (order is the recency), proxy
+     * DHCP answers carry yiaddr 0.0.0.0, and HTTP lines name no
+     * client, so a download is attached to the most recently active
+     * client and its speed is only sampled every 1000 requests.
+     * Every MAC seen is also remembered for [seenMacs]/Wake-on-LAN,
+     * because the start script truncates the log on every start.
+     */
+    suspend fun clients(): List<ClientInfo> = withContext(Dispatchers.IO) {
+        val cfg = loadConfig()
+        val cmd = "{ cat $BASE/netboot.log $ISCSI_BASE/iscsi.log 2>/dev/null" +
+            " | tail -n 2000" +
+            " | grep -E '^(dhcp: (<-|->)|tftp: RRQ|http: .* -> 200" +
+            "|iscsi: .* (connected to|disconnected|dropped))'" +
+            " | tail -n 300;" +
+            " echo @@ARP@@; cat /proc/net/arp 2>/dev/null;" +
+            " echo @@TCP@@; cat /proc/net/tcp 2>/dev/null; }" +
+            " | tr '\\n' '|'"
+        val raw = rootManager.runAsRootForChecking(listOf(cmd))
+        val found = parseClients(raw, cfg.httpPort)
+        rememberSeenMacs(found.map { it.mac })
+        found
+    }
+
+    /** Mutable merge state behind [ClientInfo]; [seq] orders recency. */
+    private class ClientBuilder {
+        var mac = ""
+        var ip = ""
+        var arch = ""
+        var bootFile = ""
+        var downloadFile = ""
+        var downloadMBps = 0.0
+        var iscsiInitiator = ""
+        var iscsiLuns = ""
+        var iscsiConnected = false
+        var httpConnected = false
+        var lastEvent = ""
+        var seq = 0
+        fun toInfo() = ClientInfo(
+            mac, ip, arch, bootFile, downloadFile, downloadMBps,
+            iscsiInitiator, iscsiLuns, iscsiConnected, httpConnected, lastEvent
+        )
+    }
+
+    private fun parseClients(raw: String, httpPort: Int): List<ClientInfo> {
+        val dhcpIn = Regex(
+            """^dhcp: <- (\S+) mac=([0-9a-fA-F:]{17}) arch=(?:Some\((\d+)\)|None)"""
+        )
+        val dhcpOut = Regex(
+            """^dhcp: -> (\S+) mac=([0-9a-fA-F:]{17}) boot=(\S*) yiaddr=(\S+)"""
+        )
+        val tftp = Regex("""^tftp: RRQ (\S+) from (\d+\.\d+\.\d+\.\d+):\d+""")
+        val http = Regex(
+            """^http: \S+ (\S+) -> 200 \(\d+ bytes, request \d+, ([0-9.]+) MB/s"""
+        )
+        val iscsiUp = Regex("""^iscsi: (.+) connected to \S+, \d+ lun\(s\): (.*)""")
+        val iscsiDown = Regex(
+            """^iscsi: (\d+\.\d+\.\d+\.\d+):\d+ (?:disconnected|dropped)"""
+        )
+        val builders = mutableListOf<ClientBuilder>()
+        var seq = 0
+        fun byMac(mac: String): ClientBuilder =
+            builders.firstOrNull { it.mac == mac }
+                ?: ClientBuilder().also { it.mac = mac; builders.add(it) }
+        fun byIp(ip: String): ClientBuilder =
+            builders.firstOrNull { it.ip == ip }
+                ?: ClientBuilder().also { it.ip = ip; builders.add(it) }
+        fun latest(): ClientBuilder? = builders.maxByOrNull { it.seq }
+        fun touch(b: ClientBuilder, line: String) {
+            b.seq = ++seq
+            b.lastEvent = line
+        }
+
+        var section = "log"
+        val arp = LinkedHashMap<String, String>()
+        val tcpPeers = mutableListOf<Pair<Int, String>>()
+        for (line in raw.split("|")) {
+            val text = line.trim()
+            when (text) {
+                "@@ARP@@" -> { section = "arp"; continue }
+                "@@TCP@@" -> { section = "tcp"; continue }
+            }
+            if (text.isEmpty()) continue
+            when (section) {
+                "arp" -> {
+                    // IP HWtype Flags MAC Mask Device
+                    val parts = text.split(Regex("\\s+"))
+                    if (parts.size >= 4 && parts[2] != "0x0" &&
+                        parts[3] != "00:00:00:00:00:00"
+                    ) {
+                        arp[parts[0]] = parts[3].lowercase()
+                    }
+                }
+                "tcp" -> {
+                    // sl local rem st ...; addresses are hex IP:port,
+                    // the IP little-endian. Only ESTABLISHED (01)
+                    // connections to our HTTP/iSCSI port count.
+                    val parts = text.split(Regex("\\s+"))
+                    if (parts.size >= 4 && parts[3] == "01") {
+                        val localPort = parts[1].substringAfter(':', "")
+                            .toIntOrNull(16)
+                        val remoteHex = parts[2].substringBefore(':')
+                        if ((localPort == httpPort || localPort == ISCSI_PORT) &&
+                            remoteHex.length == 8
+                        ) {
+                            val ip = remoteHex.chunked(2).reversed()
+                                .joinToString(".") { it.toInt(16).toString() }
+                            if (ip != "0.0.0.0") tcpPeers.add(localPort to ip)
+                        }
+                    }
+                }
+                else -> {
+                    val dhcpInMatch = dhcpIn.find(text)
+                    val dhcpOutMatch = dhcpOut.find(text)
+                    val tftpMatch = tftp.find(text)
+                    val httpMatch = http.find(text)
+                    val iscsiUpMatch = iscsiUp.find(text)
+                    val iscsiDownMatch = iscsiDown.find(text)
+                    when {
+                        dhcpInMatch != null -> {
+                            val b = byMac(dhcpInMatch.groupValues[2].lowercase())
+                            dhcpInMatch.groupValues[3].takeIf { it.isNotEmpty() }
+                                ?.let { b.arch = it }
+                            touch(b, text)
+                        }
+                        dhcpOutMatch != null -> {
+                            val b = byMac(dhcpOutMatch.groupValues[2].lowercase())
+                            dhcpOutMatch.groupValues[3].takeIf { it.isNotEmpty() }
+                                ?.let { b.bootFile = it }
+                            // Proxy answers carry 0.0.0.0: the router
+                            // owns the lease, the address is unknown here.
+                            dhcpOutMatch.groupValues[4]
+                                .takeIf { it.isNotEmpty() && it != "0.0.0.0" }
+                                ?.let { b.ip = it }
+                            touch(b, text)
+                        }
+                        tftpMatch != null -> {
+                            val b = byIp(tftpMatch.groupValues[2])
+                            b.bootFile = tftpMatch.groupValues[1]
+                            touch(b, text)
+                        }
+                        httpMatch != null -> {
+                            // No client address in the HTTP log: attach
+                            // to the most recently active client, or a
+                            // placeholder when nobody is known yet.
+                            val b = latest() ?: ClientBuilder()
+                                .also { builders.add(it) }
+                            b.downloadFile = httpMatch.groupValues[1]
+                            b.downloadMBps =
+                                httpMatch.groupValues[2].toDoubleOrNull() ?: 0.0
+                            touch(b, text)
+                        }
+                        iscsiUpMatch != null -> {
+                            val initiator = iscsiUpMatch.groupValues[1]
+                            val b = builders.firstOrNull {
+                                it.iscsiInitiator == initiator
+                            } ?: latest() ?: ClientBuilder()
+                                .also { builders.add(it) }
+                            b.iscsiInitiator = initiator
+                            b.iscsiLuns = iscsiUpMatch.groupValues[2]
+                            b.iscsiConnected = true
+                            touch(b, text)
+                        }
+                        iscsiDownMatch != null -> {
+                            val b = byIp(iscsiDownMatch.groupValues[1])
+                            b.iscsiConnected = false
+                            touch(b, text)
+                        }
+                    }
+                }
+            }
+        }
+        // Who is connected right now beats what the log last said.
+        for ((port, ip) in tcpPeers) {
+            val b = byIp(ip)
+            if (port == ISCSI_PORT) b.iscsiConnected = true else b.httpConnected = true
+            b.seq = ++seq
+        }
+        // Join MAC-only (DHCP) and IP-only (TFTP/TCP) sightings of the
+        // same computer through the ARP table.
+        val merged = mutableListOf<ClientBuilder>()
+        for (b in builders) {
+            if (b.mac.isEmpty() && b.ip.isNotEmpty()) {
+                arp[b.ip]?.let { b.mac = it }
+            }
+            if (b.ip.isEmpty() && b.mac.isNotEmpty()) {
+                arp.entries.firstOrNull { it.value == b.mac }
+                    ?.let { b.ip = it.key }
+            }
+            val same = merged.firstOrNull {
+                (b.mac.isNotEmpty() && it.mac == b.mac) ||
+                    (b.ip.isNotEmpty() && it.ip == b.ip)
+            }
+            if (same == null) {
+                merged.add(b)
+            } else {
+                if (same.mac.isEmpty()) same.mac = b.mac
+                if (same.ip.isEmpty()) same.ip = b.ip
+                if (same.arch.isEmpty()) same.arch = b.arch
+                if (same.bootFile.isEmpty()) same.bootFile = b.bootFile
+                if (same.downloadFile.isEmpty()) {
+                    same.downloadFile = b.downloadFile
+                    same.downloadMBps = b.downloadMBps
+                }
+                if (same.iscsiInitiator.isEmpty()) {
+                    same.iscsiInitiator = b.iscsiInitiator
+                    same.iscsiLuns = b.iscsiLuns
+                }
+                same.iscsiConnected = same.iscsiConnected || b.iscsiConnected
+                same.httpConnected = same.httpConnected || b.httpConnected
+                if (b.seq > same.seq) {
+                    same.seq = b.seq
+                    if (b.lastEvent.isNotEmpty()) same.lastEvent = b.lastEvent
+                }
+            }
+        }
+        return merged.sortedByDescending { it.seq }.map { it.toInfo() }
+    }
+
+    // ---- Wake-on-LAN and remembered MACs ----
+
+    private fun wolPrefs() =
+        appContext.getSharedPreferences(WOL_PREFS, Context.MODE_PRIVATE)
+
+    private fun savedMacs(key: String): List<String> =
+        wolPrefs().getString(key, "").orEmpty()
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun storeMacs(key: String, macs: List<String>) {
+        wolPrefs().edit()
+            .putString(key, macs.takeLast(MAX_SAVED_MACS).joinToString(","))
+            .apply()
+    }
+
+    /**
+     * Normalises a MAC typed by the user ("AA-BB-CC-DD-EE-FF",
+     * "aabbccddeeff", ...) to "aa:bb:cc:dd:ee:ff", or null when it
+     * is not six hex bytes.
+     */
+    fun normalizeMacAddress(mac: String): String? {
+        val hex = mac.trim().replace(":", "").replace("-", "").replace(".", "")
+        if (hex.length != 12 || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
+            return null
+        }
+        return hex.lowercase().chunked(2).joinToString(":")
+    }
+
+    /** MACs the user saved for Wake-on-LAN, oldest first. */
+    fun savedWolMacs(): List<String> = savedMacs(KEY_WOL_MACS)
+
+    /** Remembers a Wake-on-LAN MAC. False when [mac] is not a MAC. */
+    fun saveWolMac(mac: String): Boolean {
+        val normalized = normalizeMacAddress(mac) ?: return false
+        storeMacs(KEY_WOL_MACS, savedWolMacs() - normalized + normalized)
+        return true
+    }
+
+    /** Forgets a saved Wake-on-LAN MAC; true when it was saved. */
+    fun removeWolMac(mac: String): Boolean {
+        val normalized = normalizeMacAddress(mac) ?: return false
+        val before = savedWolMacs()
+        storeMacs(KEY_WOL_MACS, before - normalized)
+        return normalized in before
+    }
+
+    private fun rememberSeenMacs(macs: List<String>) {
+        val valid = macs.mapNotNull { normalizeMacAddress(it) }
+        if (valid.isEmpty()) return
+        var kept = savedMacs(KEY_SEEN_MACS)
+        for (mac in valid) kept = kept - mac + mac
+        storeMacs(KEY_SEEN_MACS, kept)
+    }
+
+    /**
+     * Every client MAC seen in DHCP, oldest first, across server
+     * restarts: refreshes from the current log first (which also
+     * persists them), then returns the remembered list. The DHCP
+     * log itself is truncated on every start, so without this the
+     * Wake-on-LAN list would forget the PC it just booted.
+     */
+    suspend fun seenMacs(): List<String> {
+        clients()
+        return savedMacs(KEY_SEEN_MACS)
+    }
+
+    /**
+     * Sends a Wake-on-LAN magic packet (UDP port 9) to [mac]: to the
+     * subnet broadcast of the configured interface and to
+     * 255.255.255.255, three rounds, from a socket bound to the
+     * interface address so the packet leaves over Wi-Fi instead of
+     * the cellular route. A successfully woken MAC is remembered in
+     * [savedWolMacs]. Returns false for a malformed MAC or when no
+     * packet could be sent.
+     */
+    suspend fun wakeOnLan(mac: String, cfg: PxeConfig = loadConfig()): Boolean =
+        withContext(Dispatchers.IO) {
+            val normalized = normalizeMacAddress(mac)
+                ?: return@withContext false
+            val macBytes = normalized.split(":")
+                .map { it.toInt(16).toByte() }.toByteArray()
+            val packet = ByteArray(6 + 16 * 6) { 0xff.toByte() }
+            for (i in 0 until 16) {
+                macBytes.copyInto(packet, 6 + i * 6)
+            }
+            val iface = address(cfg.iface)
+            val destinations = LinkedHashSet<String>()
+            iface?.let { destinations.add(subnetBroadcast(it.ip, it.prefix)) }
+            destinations.add("255.255.255.255")
+            var sent = false
+            val socket = try {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    if (iface != null) bind(InetSocketAddress(iface.ip, 0))
+                }
+            } catch (e: Exception) {
+                IsoLog.w("wol: cannot bind to ${iface?.ip} -> ${e.message}")
+                try {
+                    DatagramSocket().apply { broadcast = true }
+                } catch (fallback: Exception) {
+                    IsoLog.w("wol: no socket -> ${fallback.message}")
+                    return@withContext false
+                }
+            }
+            socket.use { sock ->
+                for (round in 0 until 3) {
+                    for (destination in destinations) {
+                        try {
+                            sock.send(
+                                DatagramPacket(
+                                    packet, packet.size,
+                                    InetAddress.getByName(destination), 9
+                                )
+                            )
+                            sent = true
+                        } catch (e: Exception) {
+                            IsoLog.w("wol: send to $destination failed -> ${e.message}")
+                        }
+                    }
+                    if (round < 2) Thread.sleep(50)
+                }
+            }
+            if (sent) {
+                saveWolMac(normalized)
+                IsoLog.i("wol: magic packet for $normalized via $destinations")
+            }
+            sent
+        }
+
+    /** Directed broadcast of an IPv4 address/prefix, e.g. 192.168.1.255. */
+    private fun subnetBroadcast(ip: String, prefix: Int): String {
+        val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4 || prefix !in 0..32) return "255.255.255.255"
+        var value = 0
+        for (part in parts) value = (value shl 8) or (part and 0xff)
+        val hostMask = when (prefix) {
+            0 -> -1
+            32 -> 0
+            else -> (1 shl (32 - prefix)) - 1
+        }
+        val broadcast = value or hostMask
+        return (3 downTo 0).joinToString(".") { shift ->
+            ((broadcast ushr (shift * 8)) and 0xff).toString()
+        }
+    }
+
 
     // ---- Standalone iSCSI sharing (no PXE) ----
 
@@ -284,6 +712,28 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     fun iscsiIsoNames(cfg: PxeConfig = loadConfig()): List<String> =
         httpEntries(cfg).filter { it.name.endsWith(".iso", ignoreCase = true) }
             .map { it.name }
+
+    /**
+     * Every file shared as an iSCSI LUN, in LUN order: the ISOs
+     * first (read-only CD LUNs, menu order), then the .img files
+     * (writable disk LUNs, menu order). Keeping the ISOs in front
+     * preserves their existing LUN numbers when an .img is added,
+     * so a PE's auto-mount target and any LUN the user memorised
+     * for manual quick-connect stay put; the new disk LUNs simply
+     * append after them.
+     */
+    fun iscsiShareNames(cfg: PxeConfig = loadConfig()): List<String> {
+        val entries = httpEntries(cfg)
+        return entries.filter { iscsiKind(it.name) == "cd" }.map { it.name } +
+            entries.filter { iscsiKind(it.name) == "disk" }.map { it.name }
+    }
+
+    /** iscsi.map type of a boot file: "cd" for an ISO, "disk" for a writable .img. */
+    private fun iscsiKind(name: String): String? = when {
+        name.endsWith(".iso", ignoreCase = true) -> "cd"
+        name.endsWith(".img", ignoreCase = true) -> "disk"
+        else -> null
+    }
 
     /**
      * Starts the iSCSI target alone, SMB-style: no DHCP/TFTP/HTTP, the
@@ -297,9 +747,9 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         }
         val w = address(cfg.iface)
             ?: return@withContext "Error: No network interface found"
-        val names = iscsiIsoNames(cfg)
+        val names = iscsiShareNames(cfg)
         if (names.isEmpty()) {
-            return@withContext "Error: Add an ISO boot file first"
+            return@withContext "Error: Add an ISO or IMG boot file first"
         }
         val www = prepareIscsiWww(cfg, names)
             ?: return@withContext "Error: Could not prepare the ISO files"
@@ -317,7 +767,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val result = rootManager.runNetbootScript(
                 "netboot_iscsi_start.sh", listOf(job.absolutePath)
             )
-            IsoLog.i("iscsi start: -> $result (${names.size} iso lun(s) on ${w.ip})")
+            IsoLog.i("iscsi start: -> $result (${names.size} lun(s) on ${w.ip})")
             if (result.startsWith("Success")) PxeKeepAliveService.start(appContext)
             result
         } finally {
@@ -361,8 +811,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             }
             @Suppress("UNUSED_EXPRESSION") lun
         }
+        // Same format as prepareWww: lun<TAB>cd|disk<TAB>filename.
+        // An older daemon reads the type field as the filename and
+        // finds nothing, so the updated daemon is required.
         File(www, "iscsi.map").writeText(
-            names.mapIndexed { lun, name -> "$lun\t$name\n" }.joinToString("")
+            names.mapIndexed { lun, name ->
+                "$lun\t${iscsiKind(name) ?: "cd"}\t$name\n"
+            }.joinToString("")
         )
         return www
     }
@@ -454,24 +909,35 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             mapTmp.copyTo(File(www, "wimboot.map"), overwrite = true)
             mapTmp.delete()
         }
-        // Every ISO is also an iSCSI CD-ROM: a PE booted with wimboot
-        // only has its WIM, so the external tool packages inside the
-        // ISO (HotPE's HotProgMods and friends) are missing from the
-        // desktop. Mounting the ISO over iSCSI from inside the PE
-        // brings them back. The map tells the daemon which file is
-        // which LUN, dense from zero in menu order; like wimboot.map
-        // it is written even when empty so a refresh cannot leave a
-        // stale ISO mounted.
+        // Every ISO is also an iSCSI CD-ROM and every .img a writable
+        // iSCSI disk: a PE booted with wimboot only has its WIM, so
+        // the external tool packages inside the ISO (HotPE's
+        // HotProgMods and friends) are missing from the desktop. The
+        // PE script hooks the ISO before wimboot starts and Windows
+        // takes the connection over through the iBFT, so the CD (and
+        // any .img disk, the initiator enumerates every LUN of the
+        // target) is already mounted on the desktop. The map tells
+        // the daemon which file is which LUN, one line per LUN as
+        // "lun<TAB>filename<TAB>cd|disk"; like wimboot.map it is
+        // written even when empty so a refresh cannot leave a stale
+        // ISO mounted. LUNs are dense from zero with the ISOs first
+        // and the .img disks after them, each group in menu order
+        // (see iscsiShareNames): adding an .img never renumbers an
+        // ISO. An older daemon ignores the third field and serves
+        // the type field as the filename, so this map format needs
+        // the updated daemon for cd and disk LUNs alike.
         val iscsiLuns = LinkedHashMap<Int, Int>()
-        entries.forEachIndexed { index, entry ->
-            if (entry.name.endsWith(".iso", ignoreCase = true)) {
-                iscsiLuns[index] = iscsiLuns.size
+        for (kind in listOf("cd", "disk")) {
+            entries.forEachIndexed { index, entry ->
+                if (iscsiKind(entry.name) == kind) {
+                    iscsiLuns[index] = iscsiLuns.size
+                }
             }
         }
         val iscsiTmp = File(www, "iscsi.map.tmp")
         iscsiTmp.writeText(buildString {
             for ((index, lun) in iscsiLuns) {
-                append("$lun\t${entries[index].name}\n")
+                append("$lun\t${iscsiKind(entries[index].name)}\t${entries[index].name}\n")
             }
         })
         if (!iscsiTmp.renameTo(File(www, "iscsi.map"))) {
@@ -482,7 +948,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             IsoLog.i(
                 "pxe: iSCSI target $ISCSI_TARGET on port $ISCSI_PORT, " +
                     iscsiLuns.entries.joinToString(", ") { (index, lun) ->
-                        "LUN $lun=${entries[index].name}"
+                        "LUN $lun=${entries[index].name} (${iscsiKind(entries[index].name)})"
                     }
             )
         }
@@ -677,26 +1143,33 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             if (pe != null) {
                 val fallback = value + "_sanboot"
                 // The tool packages of the PE live in the ISO, not in
-                // the WIM wimboot downloads. Tell the user how to
-                // mount the ISO as a CD drive from inside the PE, and
-                // give them a moment to read it before the boot takes
-                // the screen over.
+                // the WIM wimboot downloads. The script hooks the ISO
+                // as an iSCSI CD just before booting wimboot (below),
+                // so Windows takes it over through the iBFT and the
+                // drive is on the desktop already; the echo also
+                // carries the manual quick-connect details in case
+                // the hook or the takeover fails (a PE without the
+                // iSCSI initiator service, UEFI firmware without an
+                // ACPI table protocol to describe the drive with).
+                // No sleep: the WIM download gives time to read it.
                 val lun = iscsiLuns[index]
                 if (lun != null && phoneIp.isNotBlank()) {
                     if (chinese) {
-                        handlers.append("echo 进 PE 后打开 iSCSI 发起程序，快速连接 ")
+                        handlers.append("echo 本镜像将自动挂载为光驱（iSCSI LUN ").append(lun)
+                            .append("），进 PE 桌面即可用外置工具；")
+                            .append("若没挂上，在 PE 里打开 iSCSI 发起程序快速连接 ")
                             .append(phoneIp)
                             .append("，连接目标 ").append(ISCSI_TARGET)
-                            .append("，本镜像是 LUN ").append(lun)
-                            .append("，光驱里有外置工具。\n")
+                            .append("。\n")
                     } else {
-                        handlers.append("echo In the PE, open the iSCSI initiator, quick connect to ")
+                        handlers.append("echo This image is auto-mounted as a CD drive (iSCSI LUN ")
+                            .append(lun)
+                            .append(") for the external tools; if it is missing in the PE, ")
+                            .append("open the iSCSI initiator and quick connect to ")
                             .append(phoneIp)
-                            .append(", connect target ").append(ISCSI_TARGET)
-                            .append(" - this image is LUN ").append(lun)
-                            .append(", the CD drive holds the external tools.\n")
+                            .append(", target ").append(ISCSI_TARGET)
+                            .append(".\n")
                     }
-                    handlers.append("sleep 3\n")
                 }
                 // wimboot extracts a CPIO archive iPXE builds from the
                 // initrd arguments: UEFI takes the virtual name from
@@ -785,6 +1258,52 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     handlers.append("sleep 3\n")
                 }
                 handlers.append(":").append(value).append("_wimboot\n")
+                if (lun != null && phoneIp.isNotBlank()) {
+                    // Hook the ISO as an iSCSI CD after the downloads,
+                    // right before wimboot starts: the connection then
+                    // idles as little as possible, and a failed
+                    // download falls back to sanboot without a hook.
+                    // sanhook describes the drive (iBFT) unless told
+                    // not to, which is exactly what lets Windows take
+                    // the connection over; never add --no-describe.
+                    // The URI is RFC 4173:
+                    // iscsi:<server>:<protocol>:<port>:<LUN>:<target>
+                    // with the protocol field empty and the LUN in
+                    // hexadecimal, hence toString(16). A failed hook
+                    // (UEFI firmware that cannot describe SAN devices,
+                    // target unreachable) only echoes: wimboot still
+                    // boots and the user can quick-connect manually.
+                    // The sanunhook first clears a hook left by an
+                    // earlier menu choice in the same iPXE session, so
+                    // the iBFT cannot keep pointing at the wrong ISO.
+                    val uri = "iscsi:$phoneIp::$ISCSI_PORT:" +
+                        "${lun.toString(16)}:$ISCSI_TARGET"
+                    handlers.append("sanunhook --drive ").append(ISCSI_HOOK_DRIVE)
+                        .append(" ||\n")
+                    handlers.append("sanhook --drive ").append(ISCSI_HOOK_DRIVE)
+                        .append(" ").append(uri)
+                        .append(" && echo ")
+                        .append(
+                            if (chinese) {
+                                "iSCSI 已挂载（LUN $lun），进 PE 桌面光驱里有外置工具。"
+                            } else {
+                                "iSCSI hooked (LUN $lun); the CD drive with the tools " +
+                                    "should be on the PE desktop."
+                            }
+                        )
+                        .append(" || echo ")
+                        .append(
+                            if (chinese) {
+                                "iSCSI 自动挂载失败，继续启动 PE；进桌面后手动快速连接 " +
+                                    "$phoneIp（目标 $ISCSI_TARGET，LUN $lun）。"
+                            } else {
+                                "iSCSI auto-mount failed, booting the PE anyway; " +
+                                    "quick connect to $phoneIp in the PE " +
+                                    "(target $ISCSI_TARGET, LUN $lun)."
+                            }
+                        )
+                        .append("\n")
+                }
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)
