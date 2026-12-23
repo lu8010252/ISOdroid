@@ -108,7 +108,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
          * the wimboot map in the served folder.
          */
         private val RESERVED = setOf(
-            "boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map", "iscsi.map"
+            "boot.ipxe", "autoexec.ipxe", "wimboot", "wimboot.map", "iscsi.map",
+            "isodroid-iscsi.cmd", "unattend.xml"
         )
 
         /** The iSCSI target port; the initiator's quick connect uses it. */
@@ -785,13 +786,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val socket = try {
                 DatagramSocket(null).apply {
                     reuseAddress = true
-                    setBroadcast(true)
+                    broadcast = true
                     if (iface != null) bind(InetSocketAddress(iface.ip, 0))
                 }
             } catch (e: Exception) {
                 IsoLog.w("wol: cannot bind to ${iface?.ip} -> ${e.message}")
                 try {
-                    DatagramSocket().apply { setBroadcast(true) }
+                    DatagramSocket().apply { broadcast = true }
                 } catch (fallback: Exception) {
                     IsoLog.w("wol: no socket -> ${fallback.message}")
                     return@withContext false
@@ -1189,6 +1190,55 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         // The script may point at the phone's own HTTP server; resolve the
         // placeholder with the address the daemon is actually bound to.
         val ip = address(cfg.iface)?.ip ?: "127.0.0.1"
+        // Auto-mount fallback that does not rely on iBFT takeover:
+        // manual quick connect works on HotPE but the iBFT session
+        // stays "reconnecting" (the PE's iSCSI boot path is not the
+        // same as its initiator GUI), so wimboot also injects a
+        // startup script into X:\\Windows\\System32 and an
+        // unattend.xml whose RunSynchronous command launches it.
+        // The script waits for the network, starts the initiator
+        // service and quick-logins to the target - the same login
+        // the user would do by hand. If the PE shell never runs
+        // wpeinit/unattend, nothing changes and manual connect
+        // remains. The injected unattend.xml replaces any in the
+        // WIM's System32; PE images that depend on their own
+        // unattend for shell startup would lose it, which is why
+        // the command only starts our script asynchronously.
+        File(www, "isodroid-iscsi.cmd").writeText(
+            "@echo off\r\n" +
+            "rem ISOdroid: auto-connect the iSCSI CD with the external tools.\r\n" +
+            "for /l %%i in (1,1,24) do (\r\n" +
+            "  ping -n 1 -w 1000 $ip >nul && goto net_ok\r\n" +
+            "  ping -n 3 127.0.0.1 >nul\r\n" +
+            ")\r\n" +
+            ":net_ok\r\n" +
+            "net start msiscsi >nul 2>&1\r\n" +
+            "iscsicli AddTargetPortal $ip $ISCSI_PORT >nul 2>&1\r\n" +
+            "for /l %%i in (1,1,12) do (\r\n" +
+            "  iscsicli QLoginTarget $ISCSI_TARGET >nul 2>&1 && exit /b 0\r\n" +
+            "  ping -n 6 127.0.0.1 >nul\r\n" +
+            ")\r\n" +
+            "exit /b 1\r\n"
+        )
+        File(www, "unattend.xml").writeText(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
+            "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" " +
+            "xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n" +
+            "<settings pass=\"windowsPE\">\r\n" +
+            "<component name=\"Microsoft-Windows-Setup\" " +
+            "processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" " +
+            "language=\"neutral\" versionScope=\"nonSxS\">\r\n" +
+            "<RunSynchronous>\r\n" +
+            "<RunSynchronousCommand wcm:action=\"add\">\r\n" +
+            "<Order>1</Order>\r\n" +
+            "<Path>cmd /c start /min X:\\Windows\\System32\\isodroid-iscsi.cmd</Path>\r\n" +
+            "<Description>ISOdroid iSCSI auto-connect</Description>\r\n" +
+            "</RunSynchronousCommand>\r\n" +
+            "</RunSynchronous>\r\n" +
+            "</component>\r\n" +
+            "</settings>\r\n" +
+            "</unattend>\r\n"
+        )
         val baseUrl = "http://$ip:${cfg.httpPort}"
         val script = buildScript(
             cfg, baseUrl, entries, peFiles, linuxFiles, patchedBcd, ip, iscsiLuns
@@ -1429,6 +1479,17 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 }
                 handlers.append("initrd --name boot.wim \${base-url}/pe").append(index)
                     .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
+                if (lun != null && phoneIp.isNotBlank()) {
+                    // Injected into X:\Windows\System32 by wimboot:
+                    // unattend.xml launches the auto-connect script
+                    // when wpeinit processes it. Optional (|| true
+                    // via empty fallback): a failed fetch must not
+                    // stop the PE booting.
+                    handlers.append("initrd --name isodroid-iscsi.cmd \${base-url}/isodroid-iscsi.cmd")
+                        .append(" isodroid-iscsi.cmd ||\n")
+                    handlers.append("initrd --name unattend.xml \${base-url}/unattend.xml")
+                        .append(" unattend.xml ||\n")
+                }
                 // A custom PE names its WIM differently (HotPE:
                 // kernel.wim) and its BCD points at that name, so the
                 // same file is injected under both names.
