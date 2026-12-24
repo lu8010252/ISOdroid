@@ -2,6 +2,7 @@ package com.rodrig20.isodroid
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -146,8 +147,14 @@ sealed class Screen {
  * Handles the initialization of the app and sets the content
  */
 class MainActivity : ComponentActivity() {
+    // Pending long-press shortcut action (res/xml/shortcuts.xml), consumed
+    // by HomeScreen once the home UI is up. A state holder so a shortcut
+    // tapped while the app is already running (onNewIntent) also lands.
+    private val shortcutAction = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        shortcutAction.value = intent?.getStringExtra(EXTRA_SHORTCUT_ACTION)
 
         // Make content appear under the status bar
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -162,9 +169,27 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             ISOdroidTheme {
-                App()
+                App(
+                    shortcutAction = shortcutAction.value,
+                    onShortcutConsumed = { shortcutAction.value = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        shortcutAction.value = intent.getStringExtra(EXTRA_SHORTCUT_ACTION)
+    }
+
+    companion object {
+        /** Intent extra carrying the shortcut id from res/xml/shortcuts.xml. */
+        const val EXTRA_SHORTCUT_ACTION = "shortcut_action"
+        const val SHORTCUT_START_PXE = "start_pxe"
+        const val SHORTCUT_TOGGLE_SMB = "toggle_smb"
+        const val SHORTCUT_TOGGLE_ISCSI = "toggle_iscsi"
+        const val SHORTCUT_WAKE = "wake"
     }
 }
 
@@ -194,7 +219,10 @@ private fun logEnvironment(context: Context) {
  */
 @OptIn(InternalSerializationApi::class)
 @Composable
-fun App() {
+fun App(
+    shortcutAction: String? = null,
+    onShortcutConsumed: () -> Unit = {}
+) {
     // State management for app navigation and state
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Home) }
     val context = LocalContext.current
@@ -317,8 +345,15 @@ fun App() {
             }
         }
 
+        // A shortcut always lands on the home pages, even from Settings.
+        LaunchedEffect(shortcutAction) {
+            if (shortcutAction != null) currentScreen = Screen.Home
+        }
+
         when (currentScreen) {
             is Screen.Home -> HomeScreen(
+                shortcutAction = shortcutAction,
+                onShortcutConsumed = onShortcutConsumed,
                 isAppEnabled = isAppEnabled,
                 snackbarHostState = snackbarHostState,
                 isToggling = isToggling,
@@ -383,7 +418,10 @@ fun HomeScreen(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     isToggling: Boolean = false, // A gadget on/off script is running
     // Reconciles gadget state with active USB items.
-    onSyncGadget: () -> Unit = {}
+    onSyncGadget: () -> Unit = {},
+    // Pending long-press shortcut action, dispatched below.
+    shortcutAction: String? = null,
+    onShortcutConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val diskItemRepository = remember { DiskItemRepository(context) }
@@ -422,6 +460,62 @@ fun HomeScreen(
     // Three swipeable home pages: USB items, the PXE server and
     // Wake-on-LAN (its own page; the PXE page outgrew it).
     val pagerState = rememberPagerState(pageCount = { 3 })
+    // Shortcut action handed to the PXE page, which owns the PXE/iSCSI
+    // start/stop logic; cleared by that page once it has run.
+    var pxeAutoAction by remember { mutableStateOf<String?>(null) }
+
+    // Long-press shortcut dispatch: jump to the page and run the action
+    // with the same logic the on-screen switches use.
+    LaunchedEffect(shortcutAction) {
+        val action = shortcutAction ?: return@LaunchedEffect
+        when (action) {
+            MainActivity.SHORTCUT_WAKE -> pagerState.animateScrollToPage(2)
+            MainActivity.SHORTCUT_START_PXE,
+            MainActivity.SHORTCUT_TOGGLE_ISCSI -> {
+                pagerState.animateScrollToPage(1)
+                pxeAutoAction = action
+            }
+            MainActivity.SHORTCUT_TOGGLE_SMB -> {
+                pagerState.animateScrollToPage(0)
+                smbBusyCount++
+                try {
+                    val message = withTimeout(120_000) {
+                        if (smbManager.isRunning()) {
+                            smbManager.stop()
+                            tr("SMB stopped")
+                        } else {
+                            // Fresh config, not the possibly-stale UI copy:
+                            // the shortcut may be the first thing after launch.
+                            val config = imageSharing.configFlow.first()
+                            if (config.shares.isEmpty()) {
+                                tr("No SMB share yet") + " · " +
+                                    tr("Turn on a network share in the list first")
+                            } else if (smbManager.start(config) == "Success") {
+                                tr("SMB started")
+                            } else {
+                                tr("Error: SMB sharing failed")
+                            }
+                        }
+                    }
+                    smbRunning = smbManager.isRunning()
+                    smbAddresses = if (smbRunning) smbManager.localAddresses() else emptyList()
+                    snackbarHostState.showSnackbar(message)
+                } catch (_: TimeoutCancellationException) {
+                    snackbarHostState.showSnackbar(tr("Error: SMB server did not respond"))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    snackbarHostState.showSnackbar(
+                        "Error: ${e.message ?: "SMB sharing failed"}"
+                    )
+                } finally {
+                    smbBusyCount--
+                }
+            }
+        }
+        onShortcutConsumed()
+    }
+
     var qrDialog by remember { mutableStateOf(false) }
     // The list order is user-defined and persisted in the DataStore itself.
     var orderDialog by remember { mutableStateOf(false) }
@@ -782,7 +876,11 @@ fun HomeScreen(
             }
                     }
                 } else if (page == 1) {
-                    PxeScreen(rootManager)
+                    PxeScreen(
+                        rootManager,
+                        autoAction = pxeAutoAction,
+                        onAutoActionDone = { pxeAutoAction = null }
+                    )
                 } else {
                     WolScreen(rootManager)
                 }

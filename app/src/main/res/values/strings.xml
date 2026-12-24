@@ -1,3 +1,13 @@
 <resources>
     <string name="app_name">ISOdroid</string>
+
+    <!-- App shortcuts (long-press launcher icon); Chinese in values-zh. -->
+    <string name="shortcut_start_pxe_short">Start PXE</string>
+    <string name="shortcut_start_pxe_long">Start PXE server</string>
+    <string name="shortcut_toggle_smb_short">SMB on/off</string>
+    <string name="shortcut_toggle_smb_long">Toggle SMB sharing</string>
+    <string name="shortcut_toggle_iscsi_short">iSCSI on/off</string>
+    <string name="shortcut_toggle_iscsi_long">Toggle iSCSI sharing</string>
+    <string name="shortcut_wake_short">Wake PC</string>
+    <string name="shortcut_wake_long">Wake-on-LAN</string>
 </resources>

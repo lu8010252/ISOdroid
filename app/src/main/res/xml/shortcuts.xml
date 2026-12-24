@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Static app shortcuts (long-press the launcher icon). Requires API 25+;
+  on API 24 the system ignores this meta-data, so no runtime guard is
+  needed. Each shortcut opens MainActivity with a "shortcut_action"
+  extra that MainActivity dispatches (see MainActivity.kt).
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="start_pxe"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_pxe"
+        android:shortcutShortLabel="@string/shortcut_start_pxe_short"
+        android:shortcutLongLabel="@string/shortcut_start_pxe_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.rodrig20.isodroid"
+            android:targetClass="com.rodrig20.isodroid.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="start_pxe" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="toggle_smb"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_smb"
+        android:shortcutShortLabel="@string/shortcut_toggle_smb_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_smb_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.rodrig20.isodroid"
+            android:targetClass="com.rodrig20.isodroid.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="toggle_smb" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="toggle_iscsi"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_iscsi"
+        android:shortcutShortLabel="@string/shortcut_toggle_iscsi_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_iscsi_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.rodrig20.isodroid"
+            android:targetClass="com.rodrig20.isodroid.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="toggle_iscsi" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="wake"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_wake"
+        android:shortcutShortLabel="@string/shortcut_wake_short"
+        android:shortcutLongLabel="@string/shortcut_wake_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.rodrig20.isodroid"
+            android:targetClass="com.rodrig20.isodroid.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="wake" />
+        </intent>
+    </shortcut>
+</shortcuts>

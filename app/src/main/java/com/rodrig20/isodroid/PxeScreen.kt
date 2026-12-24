@@ -77,7 +77,13 @@ import kotlinx.coroutines.withContext
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PxeScreen(rootManager: RootManager) {
+fun PxeScreen(
+    rootManager: RootManager,
+    // Long-press shortcut action to run once (start PXE / toggle iSCSI),
+    // dispatched by HomeScreen; cleared via onAutoActionDone.
+    autoAction: String? = null,
+    onAutoActionDone: () -> Unit = {}
+) {
     val context = LocalContext.current
     val server = remember { PxeServer(context, rootManager) }
     val saved = remember { server.loadConfig() }
@@ -167,6 +173,57 @@ fun PxeScreen(rootManager: RootManager) {
         }
     }
 
+    // The foreground-service notification needs this on Android 13+;
+    // without it the service still starts, only the shade entry is hidden.
+    fun requestNotifPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Start/stop PXE exactly like the button below; also used by the
+    // long-press shortcut so both paths share config saving and status.
+    suspend fun togglePxeServer() {
+        if (busy) return
+        busy = true
+        try {
+            val cfg = currentConfig()
+            val out = if (running) server.stop() else {
+                server.saveConfig(cfg)
+                server.start(cfg)
+            }
+            running = server.isRunning()
+            status = out.take(80).ifBlank { server.logTail() }
+        } finally {
+            busy = false
+        }
+    }
+
+    // Standalone iSCSI master switch, shared by the switch below and
+    // the long-press shortcut. While PXE runs the target is served by
+    // PXE itself, so callers must not stop it from here.
+    suspend fun toggleIscsiMaster(on: Boolean) {
+        if (iscsiBusy) return
+        val selectedCount = files.count { it.name in iscsiShared }
+        if (on && selectedCount == 0) {
+            status = tr("No file selected for iSCSI") + " · " +
+                tr("Turn on iSCSI for a boot file above")
+            return
+        }
+        iscsiBusy = true
+        try {
+            val out = if (on) server.startIscsi(currentConfig())
+            else server.stopIscsi()
+            iscsiRunning = server.iscsiIsRunning()
+            status = out.take(80).ifBlank { server.iscsiLogTail() }
+        } finally {
+            iscsiBusy = false
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
@@ -197,6 +254,35 @@ fun PxeScreen(rootManager: RootManager) {
         iscsiRunning = server.iscsiIsRunning()
         status = if (replaced) tr("Menu updated") else server.logTail()
         refreshClients()
+    }
+
+    // Long-press shortcut: run the same start/stop logic as the
+    // on-screen controls, once, then clear the pending action.
+    LaunchedEffect(autoAction) {
+        val action = autoAction ?: return@LaunchedEffect
+        // Fresh state: this may run before the initial load above.
+        running = server.isRunning()
+        iscsiRunning = server.iscsiIsRunning()
+        when (action) {
+            MainActivity.SHORTCUT_START_PXE -> {
+                if (running) {
+                    status = tr("PXE running")
+                } else {
+                    requestNotifPermission()
+                    togglePxeServer()
+                }
+            }
+            MainActivity.SHORTCUT_TOGGLE_ISCSI -> {
+                if (running) {
+                    // PXE serves the iSCSI target itself; stopping it
+                    // here would kill PXE too, so only report state.
+                    status = tr("Running with PXE")
+                } else {
+                    toggleIscsiMaster(!iscsiRunning)
+                }
+            }
+        }
+        onAutoActionDone()
     }
 
     // Keep the display on while the server runs. With the screen dark the
@@ -513,19 +599,7 @@ fun PxeScreen(rootManager: RootManager) {
                 checked = running || iscsiRunning,
                 enabled = !busy && !iscsiBusy && !running,
                 onCheckedChange = { on ->
-                    if (on && iscsiSelectedCount == 0) {
-                        status = tr("No file selected for iSCSI") + " · " +
-                            tr("Turn on iSCSI for a boot file above")
-                    } else {
-                        iscsiBusy = true
-                        scope.launch {
-                            val out = if (on) server.startIscsi(currentConfig())
-                            else server.stopIscsi()
-                            iscsiRunning = server.iscsiIsRunning()
-                            status = out.take(80).ifBlank { server.iscsiLogTail() }
-                            iscsiBusy = false
-                        }
-                    }
+                    scope.launch { toggleIscsiMaster(on) }
                 }
             )
         }
@@ -610,24 +684,8 @@ fun PxeScreen(rootManager: RootManager) {
             ) { Text(tr("Save config"), style = MaterialTheme.typography.labelMedium) }
             Button(
                 onClick = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                    busy = true
-                    scope.launch {
-                        val cfg = currentConfig()
-                        val out = if (running) server.stop() else {
-                            server.saveConfig(cfg)
-                            server.start(cfg)
-                        }
-                        val r = server.isRunning()
-                        running = r
-                        status = out.take(80).ifBlank { server.logTail() }
-                        busy = false
-                    }
+                    requestNotifPermission()
+                    scope.launch { togglePxeServer() }
                 },
                 modifier = Modifier.weight(1f),
                 enabled = !busy
