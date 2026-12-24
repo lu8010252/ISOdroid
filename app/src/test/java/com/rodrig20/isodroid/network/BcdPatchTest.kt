@@ -72,4 +72,32 @@ class BcdPatchTest {
         assertTrue(rewritten.endsWith("boot.wim"))
         assertTrue(rewritten.length <= 24)
     }
+
+    @Test
+    fun patch_otherWimPathRewrittenToTargetWim() {
+        // FirPE-shaped BCD: default entry loads 11PEX64.WIM, second
+        // entry 03PE.WIM. Patching for the 03PE menu entry must move
+        // the default path onto the injected 03PE WIM (served as
+        // boot.wim) and leave the 03PE path alone.
+        val original = bcd("\\boot\\11pex64.wim", "\\boot\\03pe.wim", "\\boot\\boot.sdi")
+        val result = BcdPatch.patch(original, setOf("boot.wim", "03pe.wim"))
+        assertTrue(result != null)
+        assertEquals(1, result!!.changes.size)
+        assertEquals("\\sources\\boot.wim", utf16(result.bytes, 1024, 17))
+        // Second string starts after the first plus its NUL.
+        assertEquals("\\boot\\03pe.wim", utf16(result.bytes, 1024 + 18 * 2, 14))
+    }
+
+    @Test
+    fun patch_forMainWimRewritesSecondaryPath() {
+        // The other direction: patching for 11PEX64 keeps its own
+        // path and moves the 03PE path onto boot.wim (the same
+        // injected file), so no BCD entry points at a missing WIM.
+        val original = bcd("\\boot\\11pex64.wim", "\\boot\\03pe.wim")
+        val result = BcdPatch.patch(original, setOf("boot.wim", "11pex64.wim"))
+        assertTrue(result != null)
+        assertEquals(1, result!!.changes.size)
+        assertEquals("\\boot\\11pex64.wim", utf16(result.bytes, 1024, 17))
+        assertEquals("\\boot\\boot.wim", utf16(result.bytes, 1024 + 18 * 2, 14))
+    }
 }

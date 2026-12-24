@@ -199,28 +199,28 @@ class DiskImageTest {
     @Test
     fun findPe_mbrFat32() {
         val result = DiskImage.findPe(peImg())
-        assertNotNull(result.pe)
+        assertEquals(1, result.pes.size)
         assertNull(result.reason)
-        assertEquals(clusterOffset(7000), result.pe?.bootWim?.offset)
-        assertEquals(wimLength, result.pe?.bootWim?.length)
-        assertEquals(clusterOffset(5), result.pe?.bcd?.offset)
-        assertEquals(8192L, result.pe?.bcd?.length)
-        assertEquals(clusterOffset(100), result.pe?.bootSdi?.offset)
-        assertEquals("boot.wim", result.pe?.wimName)
+        assertEquals(clusterOffset(7000), result.pes.firstOrNull()?.bootWim?.offset)
+        assertEquals(wimLength, result.pes.firstOrNull()?.bootWim?.length)
+        assertEquals(clusterOffset(5), result.pes.firstOrNull()?.bcd?.offset)
+        assertEquals(8192L, result.pes.firstOrNull()?.bcd?.length)
+        assertEquals(clusterOffset(100), result.pes.firstOrNull()?.bootSdi?.offset)
+        assertEquals("boot.wim", result.pes.firstOrNull()?.wimName)
     }
 
     @Test
     fun findPe_gptFat32() {
         val result = DiskImage.findPe(peImg(gpt = true))
-        assertNotNull(result.pe)
-        assertEquals(clusterOffset(7000), result.pe?.bootWim?.offset)
-        assertEquals(clusterOffset(5), result.pe?.bcd?.offset)
+        assertEquals(1, result.pes.size)
+        assertEquals(clusterOffset(7000), result.pes.firstOrNull()?.bootWim?.offset)
+        assertEquals(clusterOffset(5), result.pes.firstOrNull()?.bcd?.offset)
     }
 
     @Test
     fun findPe_fragmentedWimFallsBack() {
         val result = DiskImage.findPe(peImg(fragmentedWim = true))
-        assertNull(result.pe)
+        assertTrue(result.pes.isEmpty())
         assertTrue(result.reason?.contains("fragmented") == true)
     }
 
@@ -250,7 +250,7 @@ class DiskImageTest {
             raf.write(boot)
         }
         val result = DiskImage.findPe(file)
-        assertNull(result.pe)
+        assertTrue(result.pes.isEmpty())
         assertTrue(result.reason?.contains("NTFS") == true)
     }
 
@@ -260,7 +260,7 @@ class DiskImageTest {
         file.deleteOnExit()
         file.writeBytes(ByteArray(64 * 1024))
         val result = DiskImage.findPe(file)
-        assertNull(result.pe)
+        assertTrue(result.pes.isEmpty())
         assertNotNull(result.reason)
     }
 }

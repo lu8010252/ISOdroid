@@ -41,8 +41,12 @@ object BcdPatch {
      * Returns a patched copy of [bcd] when it contains a .wim/.sdi
      * path outside the virtual directories, or null when every such
      * path is already standard (or cannot be shortened into one).
-     * [wimNames] are the virtual file names the WIM is injected under
-     * (boot.wim plus the original name, e.g. kernel.wim).
+     * [wimNames] are the virtual file names this entry's WIM is
+     * injected under (boot.wim plus the original name, e.g.
+     * kernel.wim). A .wim path naming any other file is rewritten
+     * onto one of these names too: in a multi-WIM image the BCD
+     * default may point at a different WIM than the menu entry the
+     * user picked, and every BCD entry must load the picked one.
      */
     fun patch(bcd: ByteArray, wimNames: Set<String>): Result? {
         val out = bcd.copyOf()
@@ -70,8 +74,12 @@ object BcdPatch {
      * bytes changes.
      */
     private fun replacement(length: Int, names: Set<String>): String? {
+        // boot.wim first: it is always injected, so an exact-length
+        // tie between it and the original name resolves to it
+        // regardless of set iteration order.
+        val ordered = names.sortedBy { it != "boot.wim" }
         val candidates = VIRTUAL_DIRS.flatMap { dir ->
-            names.map { name -> "$dir\\$name" }
+            ordered.map { name -> "$dir\\$name" }
         }.filter { it.length <= length }
         return candidates.firstOrNull { it.length == length }
             ?: candidates.maxByOrNull { it.length }

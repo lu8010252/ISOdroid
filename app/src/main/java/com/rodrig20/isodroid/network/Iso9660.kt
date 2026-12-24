@@ -30,7 +30,10 @@ object Iso9660 {
         val bootSdi: Extent?,
         /** Original WIM file name, lowercased: boot.wim, or a custom
          *  name like HotPE's kernel.wim that the BCD points at. */
-        val wimName: String = "boot.wim"
+        val wimName: String = "boot.wim",
+        /** Full path inside the image, uppercase: BOOT/11PEX64.WIM.
+         *  Tells same-named WIMs in different folders apart. */
+        val wimPath: String = ""
     )
 
     /** Which live-boot family a Linux ISO belongs to. */
@@ -68,37 +71,56 @@ object Iso9660 {
 
     /**
      * The PE files of the ISO, or null when it does not look like a PE
-     * image: no sources/boot.wim (or boot.wim in the root) bigger than
-     * 10 MiB, or one of the needed files is split over several extents
-     * (a boot.wim over 4 GiB), which a single HTTP range cannot serve.
+     * image. With several candidate WIMs this is the first of
+     * [findPeList]: the standard name, else the largest.
      */
-    fun findPe(file: File): PeFiles? {
+    fun findPe(file: File): PeFiles? = findPeList(file).firstOrNull()
+
+    /**
+     * Every PE boot WIM of the ISO, one [PeFiles] per WIM, so an
+     * image carrying several PEs (FirPE: BOOT/11PEX64.WIM plus
+     * BOOT/03PE.WIM, sharing one BCD and boot.sdi) gets one wimboot
+     * menu entry per WIM instead of only the largest. Candidates are
+     * .wim files over 10 MiB except install.wim, which is not a boot
+     * image. Order: the standard sources/boot.wim (or root boot.wim)
+     * first, then the rest largest first. A WIM split over several
+     * extents (over 4 GiB) cannot be served as one HTTP range and is
+     * left out; the others still boot. A split BCD/boot.sdi leaves
+     * the whole image to sanboot, as before.
+     */
+    fun findPeList(file: File): List<PeFiles> {
         val (files, multiExtent) = scanAll(file)
-        if (files.isEmpty()) return null
-        // The standard name first; custom PE images rename the WIM
-        // (HotPE ships kernel.wim), so any other large .wim counts too,
-        // except install.wim, which is not a boot image.
-        val wimPath = listOf("SOURCES/BOOT.WIM", "BOOT.WIM")
-            .firstOrNull { (files[it]?.length ?: 0L) > MIN_BOOT_WIM }
-            ?: files.entries
-                .filter { (path, extent) ->
-                    path.endsWith(".WIM") &&
-                        !path.endsWith("INSTALL.WIM") &&
-                        extent.length > MIN_BOOT_WIM
-                }
-                .maxByOrNull { it.value.length }?.key
-            ?: return null
+        if (files.isEmpty()) return emptyList()
         val bcdPath = listOf("BOOT/BCD", "EFI/MICROSOFT/BOOT/BCD")
             .firstOrNull { files.containsKey(it) }
         val sdiPath = "BOOT/BOOT.SDI".takeIf { files.containsKey(it) }
-        val needed = listOfNotNull(wimPath, bcdPath, sdiPath)
-        if (needed.any { it in multiExtent }) return null
-        return PeFiles(
-            bootWim = files.getValue(wimPath),
-            bcd = bcdPath?.let { files[it] },
-            bootSdi = sdiPath?.let { files[it] },
-            wimName = wimPath.substringAfterLast('/').lowercase()
-        )
+        if (listOfNotNull(bcdPath, sdiPath).any { it in multiExtent }) {
+            return emptyList()
+        }
+        val standard = listOf("SOURCES/BOOT.WIM", "BOOT.WIM")
+            .firstOrNull { (files[it]?.length ?: 0L) > MIN_BOOT_WIM }
+        val candidates = files.entries
+            .filter { (path, extent) ->
+                path.endsWith(".WIM") &&
+                    path.substringAfterLast('/') != "INSTALL.WIM" &&
+                    extent.length > MIN_BOOT_WIM &&
+                    path !in multiExtent
+            }
+            .map { it.key }
+            .sortedWith(
+                compareBy<String> { if (it == standard) 0 else 1 }
+                    .thenByDescending { files.getValue(it).length }
+                    .thenBy { it }
+            )
+        return candidates.map { wimPath ->
+            PeFiles(
+                bootWim = files.getValue(wimPath),
+                bcd = bcdPath?.let { files[it] },
+                bootSdi = sdiPath?.let { files[it] },
+                wimName = wimPath.substringAfterLast('/').lowercase(),
+                wimPath = wimPath
+            )
+        }
     }
 
     /**

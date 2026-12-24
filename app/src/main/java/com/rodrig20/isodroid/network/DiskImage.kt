@@ -26,11 +26,13 @@ import java.io.RandomAccessFile
 object DiskImage {
 
     /**
-     * Outcome of a scan: [pe] when the fast channel can be used,
-     * otherwise a human-readable [reason] for the log (the caller
-     * still offers the image through sanboot either way).
+     * Outcome of a scan: [pes], one per boot WIM the fast channel
+     * can serve (empty when it cannot be used at all), and a
+     * human-readable [reason] for the log when [pes] is empty or a
+     * WIM had to be left out (the caller still offers the image
+     * through sanboot either way).
      */
-    data class Result(val pe: Iso9660.PeFiles?, val reason: String?)
+    data class Result(val pes: List<Iso9660.PeFiles>, val reason: String?)
 
     private const val SECTOR = 512L
     private const val MAX_DEPTH = 8
@@ -50,7 +52,7 @@ object DiskImage {
             RandomAccessFile(file, "r").use { raf ->
                 val fileLength = raf.length()
                 if (fileLength < 2 * SECTOR) {
-                    return Result(null, "image too small")
+                    return Result(emptyList(), "image too small")
                 }
                 val partitions = partitionOffsets(raf, fileLength)
                 val files = LinkedHashMap<String, FatFile>()
@@ -77,7 +79,7 @@ object DiskImage {
                 }
                 if (files.isEmpty()) {
                     return Result(
-                        null,
+                        emptyList(),
                         when {
                             sawNtfs -> "boot files are on an NTFS partition, " +
                                 "which the fast channel does not read"
@@ -88,19 +90,27 @@ object DiskImage {
                         }
                     )
                 }
-                // Same WIM choice as ISO images: the standard name
-                // first, then any other large .wim except install.wim.
-                val wimPath = listOf("SOURCES/BOOT.WIM", "BOOT.WIM")
+                // Same WIM candidates as ISO images: every .wim
+                // over 10 MiB except install.wim, the standard name
+                // first, then largest first, one fast-channel entry
+                // per WIM.
+                val standard = listOf("SOURCES/BOOT.WIM", "BOOT.WIM")
                     .firstOrNull { (files[it]?.size ?: 0L) > MIN_BOOT_WIM }
-                    ?: files.entries
-                        .filter { (path, fatFile) ->
-                            path.endsWith(".WIM") &&
-                                !path.endsWith("INSTALL.WIM") &&
-                                fatFile.size > MIN_BOOT_WIM
-                        }
-                        .maxByOrNull { it.value.size }?.key
-                    ?: return Result(
-                        null,
+                val candidates = files.entries
+                    .filter { (path, fatFile) ->
+                        path.endsWith(".WIM") &&
+                            path.substringAfterLast('/') != "INSTALL.WIM" &&
+                            fatFile.size > MIN_BOOT_WIM
+                    }
+                    .map { it.key }
+                    .sortedWith(
+                        compareBy<String> { if (it == standard) 0 else 1 }
+                            .thenByDescending { files.getValue(it).size }
+                            .thenBy { it }
+                    )
+                if (candidates.isEmpty()) {
+                    return Result(
+                        emptyList(),
                         if (sawNtfs) {
                             "no boot.wim on the FAT partition " +
                                 "(it may be on the NTFS partition)"
@@ -108,34 +118,51 @@ object DiskImage {
                             "no boot.wim larger than 10 MiB on the FAT partition"
                         }
                     )
+                }
                 val bcdPath = listOf("BOOT/BCD", "EFI/MICROSOFT/BOOT/BCD", "EFI/BOOT/BCD")
                     .firstOrNull { files.containsKey(it) }
                 val sdiPath = "BOOT/BOOT.SDI".takeIf { files.containsKey(it) }
-                // Every needed file must be one contiguous run of
+                // BCD/boot.sdi must be one contiguous run of
                 // clusters; a single HTTP range cannot serve a
-                // fragmented file.
+                // fragmented file. A fragmented WIM only loses its
+                // own entry, the other WIMs still boot fast.
                 fun extentOf(path: String): Iso9660.Extent? =
                     files.getValue(path).let { it.volume.contiguousExtent(it) }
-                val bootWim = extentOf(wimPath)
-                    ?: return Result(null, "$wimPath is fragmented on the FAT partition")
                 val bcd = bcdPath?.let {
-                    extentOf(it) ?: return Result(null, "$it is fragmented on the FAT partition")
+                    extentOf(it) ?: return Result(
+                        emptyList(), "$it is fragmented on the FAT partition"
+                    )
                 }
                 val bootSdi = sdiPath?.let {
-                    extentOf(it) ?: return Result(null, "$it is fragmented on the FAT partition")
+                    extentOf(it) ?: return Result(
+                        emptyList(), "$it is fragmented on the FAT partition"
+                    )
+                }
+                val pes = ArrayList<Iso9660.PeFiles>()
+                val skipped = ArrayList<String>()
+                for (wimPath in candidates) {
+                    val bootWim = extentOf(wimPath)
+                    if (bootWim == null) {
+                        skipped.add("$wimPath is fragmented on the FAT partition")
+                        continue
+                    }
+                    pes.add(
+                        Iso9660.PeFiles(
+                            bootWim = bootWim,
+                            bcd = bcd,
+                            bootSdi = bootSdi,
+                            wimName = wimPath.substringAfterLast('/').lowercase(),
+                            wimPath = wimPath
+                        )
+                    )
                 }
                 Result(
-                    Iso9660.PeFiles(
-                        bootWim = bootWim,
-                        bcd = bcd,
-                        bootSdi = bootSdi,
-                        wimName = wimPath.substringAfterLast('/').lowercase()
-                    ),
-                    null
+                    pes,
+                    skipped.takeIf { it.isNotEmpty() }?.joinToString("; ")
                 )
             }
         } catch (e: Exception) {
-            Result(null, "cannot read image: ${e.message}")
+            Result(emptyList(), "cannot read image: ${e.message}")
         }
     }
 

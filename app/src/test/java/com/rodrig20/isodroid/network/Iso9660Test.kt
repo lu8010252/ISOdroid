@@ -257,6 +257,72 @@ class Iso9660Test {
         assertNull(Iso9660.findLinux(peIso()))
     }
 
+
+    /**
+     * A FirPE-shaped ISO: BOOT/11PEX64.WIM and BOOT/03PE.WIM sharing
+     * BOOT/BCD and BOOT/BOOT.SDI, plus a larger INSTALL.WIM that is
+     * not a boot image. Layout: sector 16 PVD, 17 root, 18 BOOT.
+     */
+    private fun dualWimIso(multiExtent03: Boolean = false): File {
+        val file = File.createTempFile("dualpe", ".iso")
+        file.deleteOnExit()
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.setLength(64L * sector)
+            val pvd = ByteArray(sector)
+            pvd[0] = 1
+            "CD001".toByteArray(Charsets.US_ASCII).copyInto(pvd, 1)
+            record(17, sector.toLong(), true, byteArrayOf(0)).copyInto(pvd, 156)
+            raf.seek(16L * sector)
+            raf.write(pvd)
+            raf.seek(17L * sector)
+            raf.write(
+                dirSector(
+                    record(17, sector.toLong(), true, byteArrayOf(0)),
+                    record(17, sector.toLong(), true, byteArrayOf(1)),
+                    record(18, sector.toLong(), true, "BOOT".toByteArray())
+                )
+            )
+            raf.seek(18L * sector)
+            raf.write(
+                dirSector(
+                    record(18, sector.toLong(), true, byteArrayOf(0)),
+                    record(17, sector.toLong(), true, byteArrayOf(1)),
+                    record(50, 8192, false, "BCD;1".toByteArray()),
+                    record(60, 3L * 1024 * 1024, false, "BOOT.SDI;1".toByteArray()),
+                    record(100, 20L * 1024 * 1024, false, "11PEX64.WIM;1".toByteArray()),
+                    record(
+                        200, 12L * 1024 * 1024, false, "03PE.WIM;1".toByteArray(),
+                        multiExtent03
+                    ),
+                    record(300, 30L * 1024 * 1024, false, "INSTALL.WIM;1".toByteArray())
+                )
+            )
+        }
+        return file
+    }
+
+    @Test
+    fun findPeList_dualWimImageGetsEntryPerWim() {
+        val pes = Iso9660.findPeList(dualWimIso())
+        // Largest first, install.wim excluded despite being biggest.
+        assertEquals(listOf("11pex64.wim", "03pe.wim"), pes.map { it.wimName })
+        assertEquals(listOf("BOOT/11PEX64.WIM", "BOOT/03PE.WIM"), pes.map { it.wimPath })
+        assertEquals(100L * sector, pes[0].bootWim.offset)
+        assertEquals(200L * sector, pes[1].bootWim.offset)
+        // Both entries share the one BCD and boot.sdi.
+        assertEquals(50L * sector, pes[0].bcd?.offset)
+        assertEquals(50L * sector, pes[1].bcd?.offset)
+        assertEquals(60L * sector, pes[1].bootSdi?.offset)
+        // findPe stays the first (largest) WIM.
+        assertEquals("11pex64.wim", Iso9660.findPe(dualWimIso())?.wimName)
+    }
+
+    @Test
+    fun findPeList_splitWimLeftOutOthersStay() {
+        val pes = Iso9660.findPeList(dualWimIso(multiExtent03 = true))
+        assertEquals(listOf("11pex64.wim"), pes.map { it.wimName })
+    }
+
     // ---------------------------------------------------------------
     // UDF: HotPE/NewBeePlus-shaped image, no ISO 9660 tree at all.
     // Layout: sector 256 AVDP, 257 partition descriptor, 258 logical

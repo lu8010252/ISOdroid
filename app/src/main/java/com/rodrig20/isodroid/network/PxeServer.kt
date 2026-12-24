@@ -1152,13 +1152,16 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val patchedBcd = patchBcds(cfg, entries, peFiles, www)
         val mapTmp = File(www, "wimboot.map.tmp")
         mapTmp.writeText(buildString {
-            for ((index, pe) in peFiles) {
+            for ((index, pes) in peFiles) {
                 val iso = entries[index].name
-                append("pe$index/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
-                if (index !in patchedBcd) {
-                    pe.bcd?.let { append("pe$index/BCD\t$iso\t${it.offset}\t${it.length}\n") }
+                pes.forEachIndexed { wimIndex, pe ->
+                    val dir = peDir(index, pes.size, wimIndex)
+                    append("$dir/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
+                    if (dir !in patchedBcd) {
+                        pe.bcd?.let { append("$dir/BCD\t$iso\t${it.offset}\t${it.length}\n") }
+                    }
+                    pe.bootSdi?.let { append("$dir/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
                 }
-                pe.bootSdi?.let { append("pe$index/boot.sdi\t$iso\t${it.offset}\t${it.length}\n") }
             }
             // Linux images share the pe<index>/ virtual namespace and
             // the same map format, so the HTTP server needs no change:
@@ -1248,40 +1251,50 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     }
 
     /**
-     * Rewrites each PE entry's BCD when its ramdisk path lies outside
-     * wimboot's virtual directories, writing the patched copy into
-     * [www] as pe<index>-bcd. Returns the indexes that were patched;
-     * every other entry keeps serving its original BCD from the ISO.
+     * Rewrites each WIM entry's BCD when a ramdisk path lies outside
+     * wimboot's virtual directories or points at another WIM of the
+     * same image, writing the patched copy into [www] as
+     * <peDir>-bcd. The patch is per WIM entry: only boot.wim and this
+     * entry's own WIM name are kept, so every .wim path in the BCD
+     * ends up loading this entry's WIM whichever BCD menu item is
+     * the default (FirPE's BCD defaults to 11PEX64.WIM; the 03PE
+     * entry rewrites that path to the injected 03PE WIM). Returns
+     * the virtual directories that were patched; every other entry
+     * keeps serving its original BCD from the image.
      */
     private fun patchBcds(
         cfg: PxeConfig,
         entries: List<BootFile>,
-        peFiles: Map<Int, Iso9660.PeFiles>,
+        peFiles: Map<Int, List<Iso9660.PeFiles>>,
         www: File
-    ): Set<Int> {
-        val patched = mutableSetOf<Int>()
-        for ((index, pe) in peFiles) {
-            val bcd = pe.bcd ?: continue
-            if (bcd.length !in 1..MAX_BCD_BYTES) continue
-            if (entries.any { it.name == "pe$index-bcd" }) continue
-            val file = entryFile(cfg, entries[index]) ?: continue
-            try {
-                val bytes = ByteArray(bcd.length.toInt())
-                RandomAccessFile(file, "r").use { raf ->
-                    raf.seek(bcd.offset)
-                    raf.readFully(bytes)
+    ): Set<String> {
+        val patched = mutableSetOf<String>()
+        for ((index, pes) in peFiles) {
+            pes.forEachIndexed { wimIndex, pe ->
+                val bcd = pe.bcd ?: return@forEachIndexed
+                if (bcd.length !in 1..MAX_BCD_BYTES) return@forEachIndexed
+                val dir = peDir(index, pes.size, wimIndex)
+                if (entries.any { it.name == "$dir-bcd" }) return@forEachIndexed
+                val file = entryFile(cfg, entries[index]) ?: return@forEachIndexed
+                try {
+                    val bytes = ByteArray(bcd.length.toInt())
+                    RandomAccessFile(file, "r").use { raf ->
+                        raf.seek(bcd.offset)
+                        raf.readFully(bytes)
+                    }
+                    val result = BcdPatch.patch(
+                        bytes, setOf("boot.wim", pe.wimName)
+                    ) ?: return@forEachIndexed
+                    File(www, "$dir-bcd").writeBytes(result.bytes)
+                    patched.add(dir)
+                    IsoLog.i(
+                        "pxe: ${entries[index].name} [${peWimLabel(pe, pes)}] " +
+                            "BCD patched for wimboot: " +
+                            result.changes.joinToString(", ")
+                    )
+                } catch (e: Exception) {
+                    IsoLog.w("pxe: BCD patch failed for ${entries[index].name} -> ${e.message}")
                 }
-                val result = BcdPatch.patch(
-                    bytes, setOf("boot.wim", pe.wimName)
-                ) ?: continue
-                File(www, "pe$index-bcd").writeBytes(result.bytes)
-                patched.add(index)
-                IsoLog.i(
-                    "pxe: ${entries[index].name} BCD patched for wimboot: " +
-                        result.changes.joinToString(", ")
-                )
-            } catch (e: Exception) {
-                IsoLog.w("pxe: BCD patch failed for ${entries[index].name} -> ${e.message}")
             }
         }
         return patched
@@ -1289,40 +1302,60 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     /**
      * The PE files of every .iso and .img entry, keyed by the entry's
-     * index in [entries] (the same index the menu and the wimboot.map
-     * use). Entries that are not PE images are simply absent. A .img
-     * whose boot files cannot be served as ranges (NTFS partition,
-     * fragmented boot.wim) is absent too, but the reason is logged:
-     * it still boots through its sanboot entry, just slowly.
+     * index in [entries] (the same index the menu uses), one
+     * [Iso9660.PeFiles] per boot WIM in the image. Entries that are
+     * not PE images are simply absent. A .img whose boot files
+     * cannot be served as ranges (NTFS partition, fragmented
+     * boot.wim) is absent too, but the reason is logged: it still
+     * boots through its sanboot entry, just slowly.
      */
     private fun scanPeFiles(
         cfg: PxeConfig,
         entries: List<BootFile>
-    ): Map<Int, Iso9660.PeFiles> {
-        val found = LinkedHashMap<Int, Iso9660.PeFiles>()
+    ): Map<Int, List<Iso9660.PeFiles>> {
+        val found = LinkedHashMap<Int, List<Iso9660.PeFiles>>()
         entries.forEachIndexed { index, entry ->
             val file = entryFile(cfg, entry) ?: return@forEachIndexed
             when {
                 entry.name.endsWith(".iso", ignoreCase = true) -> {
-                    val pe = Iso9660.findPe(file) ?: return@forEachIndexed
-                    IsoLog.i("pxe: ${entry.name} is a PE image, booting it with wimboot")
-                    found[index] = pe
+                    val pes = Iso9660.findPeList(file)
+                    if (pes.isEmpty()) return@forEachIndexed
+                    IsoLog.i(
+                        "pxe: ${entry.name} is a PE image, booting it with wimboot" +
+                            if (pes.size > 1) {
+                                " (${pes.size} WIMs: " +
+                                    pes.joinToString(", ") { peWimLabel(it, pes) } + ")"
+                            } else {
+                                ""
+                            }
+                    )
+                    found[index] = pes
                 }
                 entry.name.endsWith(".img", ignoreCase = true) -> {
                     val result = DiskImage.findPe(file)
-                    val pe = result.pe
-                    if (pe == null) {
+                    if (result.pes.isEmpty()) {
                         IsoLog.i(
                             "pxe: ${entry.name} has no wimboot fast channel " +
                                 "(${result.reason}), booting it with sanboot"
                         )
                         return@forEachIndexed
                     }
+                    if (result.reason != null) {
+                        IsoLog.i("pxe: ${entry.name}: ${result.reason}")
+                    }
                     IsoLog.i(
                         "pxe: ${entry.name} is a PE disk image, booting it with " +
-                            "wimboot (a compat sanboot entry stays in the menu)"
+                            "wimboot (a compat sanboot entry stays in the menu)" +
+                            if (result.pes.size > 1) {
+                                " (${result.pes.size} WIMs: " +
+                                    result.pes.joinToString(", ") {
+                                        peWimLabel(it, result.pes)
+                                    } + ")"
+                            } else {
+                                ""
+                            }
                     )
-                    found[index] = pe
+                    found[index] = result.pes
                 }
             }
         }
@@ -1381,6 +1414,32 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         return entries
     }
 
+
+    /**
+     * Virtual directory serving one WIM entry of entry [index]:
+     * pe<index> for a single-WIM image (unchanged), pe<index>_<n>
+     * per WIM when the image carries several, so their boot.wim/BCD
+     * ranges never collide in wimboot.map.
+     */
+    private fun peDir(index: Int, wimCount: Int, wimIndex: Int): String =
+        if (wimCount > 1) "pe${index}_$wimIndex" else "pe$index"
+
+    /** Menu handler label of one WIM entry; see [peDir]. */
+    private fun peHandlerValue(index: Int, wimCount: Int, wimIndex: Int): String =
+        if (wimCount > 1) "file${index}_w$wimIndex" else "file$index"
+
+    /**
+     * Menu label of one WIM among several: its name without the
+     * extension, uppercased (11PEX64, 03PE), or the full path inside
+     * the image when two WIMs share a name.
+     */
+    private fun peWimLabel(pe: Iso9660.PeFiles, pes: List<Iso9660.PeFiles>): String =
+        if (pes.count { it.wimName == pe.wimName } > 1 && pe.wimPath.isNotEmpty()) {
+            pe.wimPath.removeSuffix(".WIM")
+        } else {
+            pe.wimName.removeSuffix(".wim").uppercase()
+        }
+
     /**
      * Builds the iPXE script: the script of the user with the entries for
      * the files on the phone filled in.
@@ -1393,9 +1452,9 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         cfg: PxeConfig,
         baseUrl: String,
         entries: List<BootFile>,
-        peFiles: Map<Int, Iso9660.PeFiles>,
+        peFiles: Map<Int, List<Iso9660.PeFiles>>,
         linuxFiles: Map<Int, Iso9660.LinuxFiles>,
-        patchedBcd: Set<Int> = emptySet(),
+        patchedBcd: Set<String> = emptySet(),
         phoneIp: String = "",
         iscsiLuns: Map<Int, Int> = emptyMap()
     ): String {
@@ -1404,10 +1463,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val chinese = raw.contains(PxeConfig.MENU_LANG_ZH)
         // The first file of the phone is the entry that is selected when the
         // menu opens. Without any file the menu starts on the local disk.
-        raw = raw.replace(
-            PxeConfig.DEFAULT_ITEM_PLACEHOLDER,
-            if (entries.isEmpty()) "exit" else "file0"
-        )
+        // The first entry's first handler: file0, or file0_w0 when
+        // the first image carries several WIMs.
+        val firstValue = if (entries.isEmpty()) {
+            "exit"
+        } else {
+            peHandlerValue(0, peFiles[0]?.size ?: 0, 0)
+        }
+        raw = raw.replace(PxeConfig.DEFAULT_ITEM_PLACEHOLDER, firstValue)
         if (entries.isEmpty()) {
             return raw
                 .replace(PxeConfig.AUTO_FILES_MARKER, "")
@@ -1423,20 +1486,33 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val handlers = StringBuilder()
         entries.forEachIndexed { index, entry ->
             val value = "file$index"
-            val marker = when {
-                peFiles.containsKey(index) -> " [wimboot]"
-                linuxFiles.containsKey(index) -> " [linux]"
-                else -> ""
-            }
+            val pes = peFiles[index].orEmpty()
             // bootmgr.exe/bootmgfw.efi are helpers for wimboot, not
             // boot entries.
-            val isImgPe = peFiles.containsKey(index) &&
+            val isImgPe = pes.isNotEmpty() &&
                 entry.name.endsWith(".img", ignoreCase = true)
             if (!entry.name.equals("bootmgr.exe", ignoreCase = true) &&
                 !entry.name.equals("bootmgfw.efi", ignoreCase = true)) {
-                items.append("item ").append(value).append("        ").append(entry.name)
-                .append(marker)
-                    .append(" (").append(entry.sizeLabel).append(")").append("\n")
+                if (pes.size > 1) {
+                    // One menu entry per WIM, labelled with the WIM
+                    // name: FirPE-V2.1.1.iso [11PEX64], [03PE].
+                    pes.forEachIndexed { wimIndex, pe ->
+                        items.append("item ")
+                            .append(peHandlerValue(index, pes.size, wimIndex))
+                            .append("        ").append(entry.name)
+                            .append(" [").append(peWimLabel(pe, pes)).append("]")
+                            .append(" (").append(entry.sizeLabel).append(")").append("\n")
+                    }
+                } else {
+                    val marker = when {
+                        pes.isNotEmpty() -> " [wimboot]"
+                        linuxFiles.containsKey(index) -> " [linux]"
+                        else -> ""
+                    }
+                    items.append("item ").append(value).append("        ").append(entry.name)
+                        .append(marker)
+                        .append(" (").append(entry.sizeLabel).append(")").append("\n")
+                }
                 // A PE disk image also gets a compat entry that boots
                 // it the old way (sanboot, whole disk over the SAN):
                 // wimboot fails on some machines, and the user must
@@ -1449,17 +1525,28 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                         .append(" (").append(entry.sizeLabel).append(")").append("\n")
                 }
             }
-            handlers.append(":").append(value).append("\n")
-            handlers.append("echo ").append(booting).append(entry.name)
-                .append(if (chinese) "..." else " from the phone...").append("\n")
-            // A PE image boots with wimboot: boot.wim is downloaded in one
+            if (pes.isEmpty()) {
+                handlers.append(":").append(value).append("\n")
+                handlers.append("echo ").append(booting).append(entry.name)
+                    .append(if (chinese) "..." else " from the phone...").append("\n")
+            }
+            // A PE image boots with wimboot: the WIM is downloaded in one
             // go over HTTP instead of being read sector by sector through
             // the SAN emulation, which crawls over Wi-Fi. The virtual
-            // files pe<index>/... are ranges inside the ISO, served from
-            // wimboot.map. Any step failing falls through to sanboot.
-            val pe = peFiles[index]
-            if (pe != null) {
+            // files of each WIM entry are ranges inside the image, served
+            // from wimboot.map. Any step failing falls through to the
+            // shared sanboot section below, so a WIM wimboot cannot boot
+            // (a Win2003-era 03PE, say) never blocks the other entries.
+            pes.forEachIndexed { wimIndex, pe ->
+                val handler = peHandlerValue(index, pes.size, wimIndex)
+                val dir = peDir(index, pes.size, wimIndex)
                 val fallback = value + "_sanboot"
+                handlers.append(":").append(handler).append("\n")
+                handlers.append("echo ").append(booting).append(entry.name)
+                    .append(
+                        if (pes.size > 1) " [${peWimLabel(pe, pes)}]" else ""
+                    )
+                    .append(if (chinese) "..." else " from the phone...").append("\n")
                 // The ISO is shared as an iSCSI CD LUN while PXE
                 // runs; echo the manual quick-connect details so the
                 // user can mount it from inside the PE when needed.
@@ -1498,26 +1585,26 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 if (pe.bcd != null) {
                     // A patched BCD is a plain file in the served
                     // folder; the original is a range inside the ISO.
-                    val bcdUrl = if (index in patchedBcd) {
-                        "\${base-url}/pe$index-bcd"
+                    val bcdUrl = if (dir in patchedBcd) {
+                        "\${base-url}/$dir-bcd"
                     } else {
-                        "\${base-url}/pe$index/BCD"
+                        "\${base-url}/$dir/BCD"
                     }
                     handlers.append("initrd --name BCD ").append(bcdUrl)
                         .append(" BCD || goto ").append(fallback).append("\n")
                 }
                 if (pe.bootSdi != null) {
-                    handlers.append("initrd --name boot.sdi \${base-url}/pe").append(index)
+                    handlers.append("initrd --name boot.sdi \${base-url}/").append(dir)
                         .append("/boot.sdi boot.sdi || goto ").append(fallback).append("\n")
                 }
-                handlers.append("initrd --name boot.wim \${base-url}/pe").append(index)
+                handlers.append("initrd --name boot.wim \${base-url}/").append(dir)
                     .append("/boot.wim boot.wim || goto ").append(fallback).append("\n")
                 // A custom PE names its WIM differently (HotPE:
                 // kernel.wim) and its BCD points at that name, so the
                 // same file is injected under both names.
                 if (pe.wimName != "boot.wim") {
                     handlers.append("initrd --name ").append(pe.wimName)
-                        .append(" \${base-url}/pe").append(index)
+                        .append(" \${base-url}/").append(dir)
                         .append("/boot.wim ").append(pe.wimName)
                         .append(" || goto ").append(fallback).append("\n")
                 }
@@ -1538,7 +1625,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     it.name.equals("bootmgfw.efi", ignoreCase = true)
                 }
                 handlers.append("iseq \${platform} efi && goto ")
-                    .append(value).append("_efi ||\n")
+                    .append(handler).append("_efi ||\n")
                 if (hasBiosBootmgr) {
                     handlers.append("initrd --name bootmgr.exe \${base-url}/bootmgr.exe bootmgr.exe")
                         .append(" || goto ").append(fallback).append("\n")
@@ -1554,8 +1641,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                         }
                     ).append("\n")
                 }
-                handlers.append("goto ").append(value).append("_wimboot\n")
-                handlers.append(":").append(value).append("_efi\n")
+                handlers.append("goto ").append(handler).append("_wimboot\n")
+                handlers.append(":").append(handler).append("_efi\n")
                 if (hasEfiBootmgr) {
                     handlers.append("initrd --name bootmgfw.efi \${base-url}/bootmgfw.efi bootmgfw.efi")
                         .append(" || goto ").append(fallback).append("\n")
@@ -1574,12 +1661,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     ).append("\n")
                     handlers.append("sleep 3\n")
                 }
-                handlers.append(":").append(value).append("_wimboot\n")
+                handlers.append(":").append(handler).append("_wimboot\n")
                 handlers.append("boot || goto ").append(fallback).append("\n")
-                handlers.append(":").append(fallback).append("\n")
+            }
+            if (pes.isNotEmpty()) {
                 // Any wimboot step failing lands here and boots the
                 // image the slow way instead of stopping: an ISO as
                 // a CD, a disk image in compat (sanboot) mode.
+                handlers.append(":").append(value).append("_sanboot\n")
                 handlers.append("echo ").append(booting).append(entry.name)
                     .append(
                         when {
@@ -1690,7 +1779,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             lines.subList(0, choose) + items.toString().trimEnd().lines() + lines.subList(choose, lines.size)
         } else {
             listOf(heading) + items.toString().trimEnd().lines() +
-                listOf("choose --default file0 selected || goto isodroid_continue", ":isodroid_continue") +
+                listOf("choose --default $firstValue selected || goto isodroid_continue", ":isodroid_continue") +
                 lines
         }
         return newLines.joinToString("\n") + "\n" + handlers
