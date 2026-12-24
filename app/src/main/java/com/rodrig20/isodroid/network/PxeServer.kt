@@ -791,13 +791,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val socket = try {
                 DatagramSocket(null).apply {
                     reuseAddress = true
-                    broadcast = true
+                    this.broadcast = true
                     if (iface != null) bind(InetSocketAddress(iface.ip, 0))
                 }
             } catch (e: Exception) {
                 IsoLog.w("wol: cannot bind to ${iface?.ip} -> ${e.message}")
                 try {
-                    DatagramSocket().apply { broadcast = true }
+                    DatagramSocket().apply { this.broadcast = true }
                 } catch (fallback: Exception) {
                     IsoLog.w("wol: no socket -> ${fallback.message}")
                     return@withContext false
