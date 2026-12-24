@@ -24,7 +24,8 @@ package com.rodrig20.isodroid.network
  *    the WIM/BCD/boot.sdi/bootmgr are injected, so bootmgr fails
  *    loading \grldr with 0xc000000f. When the {bootmgr} default
  *    element (0x23000003) does not point at a ramdisk PE entry,
- *    it is retargeted (same 16 GUID bytes) to the entry whose
+ *    it is retargeted (the element holds a 38-character GUID
+ *    string, REG_SZ, rewritten in place) to the entry whose
  *    device element references this menu entry's WIM, and the
  *    timeout element (0x25000004) is zeroed so bootmgr loads it
  *    directly instead of showing a menu whose other entries
@@ -178,25 +179,35 @@ object BcdPatch {
             val target = peEntries.maxByOrNull { it.value }!!.key
             val elements = hive.child(mgr, "Elements") ?: return null
 
+            // Object elements (23000003) and object lists
+            // (24000001) store GUIDs as UTF-16 strings
+            // ("{xxxxxxxx-...}", 38 chars), NOT as 16 binary
+            // bytes. Writing binary GUID bytes here corrupts the
+            // element and bootmgr reports 0xc000000d.
             var changed: String? = null
             val defaultEl = hive.child(elements, "23000003")
             val defaultData = defaultEl?.let { hive.firstValue(it) }
-            if (defaultData != null && defaultData.second >= 16) {
-                val current = guidString(bcd, defaultData.first)
+            if (defaultData != null) {
+                val current = guidString(bcd, defaultData)
+                    ?: return null
                 if (current in peEntries) return null
-                guidBytes(target).copyInto(bcd, defaultData.first)
+                writeUtf16(bcd, defaultData.first, target, 38)
                 changed = "BCD default $current -> $target"
-            } else {
-                // No default element: bootmgr falls back to the
-                // display order, so put the PE entry first there.
-                val orderEl = hive.child(elements, "24000001") ?: return null
-                val orderData = hive.firstValue(orderEl) ?: return null
-                if (orderData.second < 16) return null
-                val current = guidString(bcd, orderData.first)
-                if (current in peEntries) return null
-                guidBytes(target).copyInto(bcd, orderData.first)
-                changed = "BCD display order $current -> $target"
             }
+            // Put the PE entry first in the display order too, so
+            // the menu bootmgr builds starts from a loadable entry
+            // even if it ignores the default element.
+            val orderEl = hive.child(elements, "24000001")
+            val orderData = orderEl?.let { hive.firstValue(it) }
+            if (orderData != null) {
+                val first = guidString(bcd, orderData)
+                if (first != null && first != target) {
+                    writeUtf16(bcd, orderData.first, target, 38)
+                    changed = (changed?.plus(", ") ?: "") +
+                        "BCD display order $first -> $target"
+                }
+            }
+            if (changed == null) return null
             // Boot the retargeted entry directly; the menu's other
             // entries (grldr) cannot load from the injected files.
             val timeoutEl = hive.child(elements, "25000004")
@@ -220,8 +231,10 @@ object BcdPatch {
      */
     private fun peScore(hive: Hive, obj: Int, wimNames: Set<String>): Int {
         val elements = hive.child(obj, "Elements") ?: return 0
+        val ids = mutableSetOf<String>()
         var best = 0
         for (el in hive.subkeys(elements)) {
+            ids.add(hive.keyName(el).lowercase())
             for ((at, size) in hive.values(el)) {
                 for ((_, text) in utf16Strings(hive.bytes, at, at + size)) {
                     val lower = text.lowercase()
@@ -232,35 +245,34 @@ object BcdPatch {
                 }
             }
         }
-        return best
+        if (best == 0) return 0
+        // A loadable osloader entry needs at least device and
+        // path; an object that merely mentions the WIM (e.g. a
+        // ramdisk-options or resume object) must not be picked.
+        if ("11000001" !in ids || "12000002" !in ids) return 0
+        var score = best * 10
+        if ("21000001" in ids) score += 2
+        if ("22000002" in ids) score += 1
+        return score
     }
 
-    /** GUID at [at] in Windows mixed-endian layout, lowercased. */
-    private fun guidString(bytes: ByteArray, at: Int): String {
-        fun hex(from: Int, count: Int, reverse: Boolean): String {
-            val idx = if (reverse) (from + count - 1 downTo from)
-            else (from until from + count)
-            return idx.joinToString("") { "%02x".format(bytes[at + it]) }
+    /**
+     * GUID string stored in an object/object-list element value
+     * (UTF-16LE "{xxxxxxxx-...}"), lowercased, or null when the
+     * value is not a 38-character GUID string.
+     */
+    private fun guidString(bytes: ByteArray, data: Pair<Int, Int>): String? {
+        val (at, size) = data
+        if (size < 38 * 2) return null
+        val sb = StringBuilder()
+        for (i in 0 until 38) {
+            val c = (bytes[at + i * 2].toInt() and 0xff) or
+                ((bytes[at + i * 2 + 1].toInt() and 0xff) shl 8)
+            if (c !in 0x20..0x7e) return null
+            sb.append(c.toChar())
         }
-        return "{" + hex(0, 4, true) + "-" + hex(4, 2, true) + "-" +
-            hex(6, 2, true) + "-" + hex(8, 2, false) + "-" +
-            hex(10, 6, false) + "}"
-    }
-
-    /** Inverse of [guidString]. */
-    private fun guidBytes(guid: String): ByteArray {
-        val hex = guid.trim('{', '}').replace("-", "")
-        require(hex.length == 32)
-        val raw = ByteArray(16) {
-            hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
-        }
-        // First three fields are stored little-endian.
-        return byteArrayOf(
-            raw[3], raw[2], raw[1], raw[0],
-            raw[5], raw[4], raw[7], raw[6],
-            raw[8], raw[9], raw[10], raw[11],
-            raw[12], raw[13], raw[14], raw[15]
-        )
+        val text = sb.toString().lowercase()
+        return if (text.startsWith("{") && text.endsWith("}")) text else null
     }
 
     /**

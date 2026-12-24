@@ -107,18 +107,6 @@ class BcdPatchTest {
     private val grldrGuid = "{11111111-2222-3333-4444-555555555555}"
     private val peGuid = "{12345678-9abc-def0-1122-334455667788}"
 
-    /** GUID in Windows mixed-endian layout, as stored in the BCD. */
-    private fun guidBytes(guid: String): ByteArray {
-        val hex = guid.trim('{', '}').replace("-", "")
-        val raw = ByteArray(16) {
-            hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
-        }
-        return byteArrayOf(
-            raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6],
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
-        )
-    }
-
     private fun utf16Bytes(text: String): ByteArray {
         val bytes = ByteArray((text.length + 1) * 2)
         for (i in text.indices) {
@@ -146,8 +134,12 @@ class BcdPatchTest {
                 hive.key(
                     "Elements",
                     subkeys = listOf(
-                        element("23000003", guidBytes(defaultGuid))
+                        element("23000003", utf16Bytes(defaultGuid))
                             .also { defaultAt = hive.lastDataAt },
+                        element(
+                            "24000001",
+                            utf16Bytes(defaultGuid) + byteArrayOf(0, 0)
+                        ),
                         element(
                             "25000004",
                             byteArrayOf(5, 0, 0, 0, 0, 0, 0, 0)
@@ -176,7 +168,9 @@ class BcdPatchTest {
                         element(
                             "12000002",
                             utf16Bytes("\\windows\\system32\\winload.exe")
-                        )
+                        ),
+                        element("21000001", device),
+                        element("22000002", utf16Bytes("\\Windows"))
                     )
                 )
             )
@@ -196,12 +190,10 @@ class BcdPatchTest {
         val result = BcdPatch.patch(original, setOf("boot.wim", "11pex64.wim"))
         assertTrue(result != null)
         assertTrue(result!!.changes.any { it.contains("BCD default") })
-        // Default GUID now the PE entry, timeout zeroed.
-        assertTrue(
-            guidBytes(peGuid).contentEquals(
-                result.bytes.copyOfRange(defaultAt, defaultAt + 16)
-            )
-        )
+        // Default GUID string now the PE entry, timeout zeroed.
+        // Object elements store GUIDs as UTF-16 strings, not
+        // 16 binary bytes.
+        assertEquals(peGuid, utf16(result.bytes, defaultAt, 38))
         assertTrue(
             result.bytes.copyOfRange(timeoutAt, timeoutAt + 8)
                 .all { it.toInt() == 0 }
