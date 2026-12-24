@@ -495,14 +495,14 @@ fun PxeScreen(rootManager: RootManager) {
                     text = when {
                         running -> tr("Running with PXE") + " · " +
                             server.localAddress(currentConfig()) + " · " +
-                            iscsiSelectedCount + " " + tr("shared")
+                            iscsiSelectedCount.toString() + " " + tr("shared")
                         iscsiSelectedCount == 0 ->
                             tr("No file selected for iSCSI") + " · " +
                                 tr("Turn on iSCSI for a boot file above")
                         iscsiRunning -> server.localAddress(currentConfig()) +
                             " · " + PxeServer.ISCSI_TARGET + " · " +
-                            iscsiSelectedCount + " " + tr("shared")
-                        else -> iscsiSelectedCount + " " + tr("selected for iSCSI") +
+                            iscsiSelectedCount.toString() + " " + tr("shared")
+                        else -> iscsiSelectedCount.toString() + " " + tr("selected for iSCSI") +
                             " · " + tr("Share ISOs as CD drives, no PXE needed")
                     },
                     style = MaterialTheme.typography.labelSmall,
