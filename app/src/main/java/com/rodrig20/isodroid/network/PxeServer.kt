@@ -1129,7 +1129,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             for ((index, pes) in peFiles) {
                 val iso = entries[index].name
                 pes.forEachIndexed { wimIndex, pe ->
-                    val dir = peDir(index, pes.size, wimIndex)
+                    val dir = peDir(index, wimIndex)
                     append("$dir/boot.wim\t$iso\t${pe.bootWim.offset}\t${pe.bootWim.length}\n")
                     if (dir !in patchedBcd) {
                         pe.bcd?.let { append("$dir/BCD\t$iso\t${it.offset}\t${it.length}\n") }
@@ -1243,7 +1243,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             pes.forEachIndexed { wimIndex, pe ->
                 val bcd = pe.bcd ?: return@forEachIndexed
                 if (bcd.length !in 1..MAX_BCD_BYTES) return@forEachIndexed
-                val dir = peDir(index, pes.size, wimIndex)
+                val dir = peDir(index, wimIndex)
                 if (entries.any { it.name == "$dir-bcd" }) return@forEachIndexed
                 val file = entryFile(cfg, entries[index]) ?: return@forEachIndexed
                 try {
@@ -1392,11 +1392,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
      * the HTTP daemon recognises a virtual path as pe<digits>/<name>
      * and answers 404 for anything else, so the earlier
      * pe<index>_<n> form silently broke every multi-WIM image
-     * (FirPE img and ISO alike fell back to sanboot). [wimCount] is
-     * kept for the call sites' readability; the encoding needs no
-     * special case for a single WIM.
+     * (FirPE img and ISO alike fell back to sanboot). The encoding
+     * needs no special case for a single WIM.
      */
-    private fun peDir(index: Int, wimCount: Int, wimIndex: Int): String =
+    private fun peDir(index: Int, wimIndex: Int): String =
         "pe${index * 100 + wimIndex}"
 
     /** Menu handler label of one WIM entry; see [peDir]. */
@@ -1514,7 +1513,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             // (a Win2003-era 03PE, say) never blocks the other entries.
             pes.forEachIndexed { wimIndex, pe ->
                 val handler = peHandlerValue(index, pes.size, wimIndex)
-                val dir = peDir(index, pes.size, wimIndex)
+                val dir = peDir(index, wimIndex)
                 val fallback = value + "_sanboot"
                 handlers.append(":").append(handler).append("\n")
                 handlers.append("echo ").append(booting).append(entry.name)
