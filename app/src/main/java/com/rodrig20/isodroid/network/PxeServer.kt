@@ -94,7 +94,17 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         val name: String,
         val mac: String,
         val broadcast: String = "",
-        val port: Int = 9
+        val port: Int = 9,
+        /** Remote wake target: domain, IPv4 or IPv6 (FRP / direct). */
+        val remoteAddress: String = "",
+        val remotePort: Int = 9
+    )
+
+    /** Outcome of one wake: LAN and remote sends are independent. */
+    data class WolWakeResult(
+        val lanSent: Boolean,
+        val remoteSent: Boolean,
+        val remoteError: String = ""
     )
 
     companion object {
@@ -655,7 +665,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     name = parts.getOrNull(0).orEmpty(),
                     mac = mac,
                     broadcast = parts.getOrNull(2).orEmpty(),
-                    port = parts.getOrNull(3)?.toIntOrNull()?.coerceIn(1, 65535) ?: 9
+                    port = parts.getOrNull(3)?.toIntOrNull()?.coerceIn(1, 65535) ?: 9,
+                    // Fields appended later; old records lack them.
+                    remoteAddress = parts.getOrNull(4).orEmpty(),
+                    remotePort = parts.getOrNull(5)?.toIntOrNull()?.coerceIn(1, 65535) ?: 9
                 )
             }
         val known = stored.map { it.mac }.toSet()
@@ -673,8 +686,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         wolPrefs().edit().putString(
             KEY_WOL_COMPUTERS,
             computers.takeLast(MAX_SAVED_MACS).joinToString("\n") {
-                listOf(clean(it.name), it.mac, clean(it.broadcast), it.port.toString())
-                    .joinToString("\t")
+                listOf(
+                    clean(it.name), it.mac, clean(it.broadcast), it.port.toString(),
+                    clean(it.remoteAddress), it.remotePort.toString()
+                ).joinToString("\t")
             }
         ).apply()
         // Keep the legacy MAC list in sync for any older reader.
@@ -694,10 +709,14 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 }
             }
         ) return false
+        val remote = computer.remoteAddress.trim().removeSurrounding("[", "]")
+        if (remote.isNotEmpty() && !remote.matches(Regex("[A-Za-z0-9._:%-]+"))) return false
         val entry = computer.copy(
             mac = mac,
             broadcast = broadcast,
-            port = computer.port.coerceIn(1, 65535)
+            port = computer.port.coerceIn(1, 65535),
+            remoteAddress = remote,
+            remotePort = computer.remotePort.coerceIn(1, 65535)
         )
         storeWolComputers(wolComputers().filter { it.mac != mac } + entry)
         return true
@@ -764,11 +783,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         mac: String,
         cfg: PxeConfig = loadConfig(),
         broadcast: String = "",
-        port: Int = 9
-    ): Boolean =
+        port: Int = 9,
+        remoteAddress: String = "",
+        remotePort: Int = 9
+    ): WolWakeResult =
         withContext(Dispatchers.IO) {
             val normalized = normalizeMacAddress(mac)
-                ?: return@withContext false
+                ?: return@withContext WolWakeResult(false, false)
             val macBytes = normalized.split(":")
                 .map { it.toInt(16).toByte() }.toByteArray()
             val packet = ByteArray(6 + 16 * 6) { 0xff.toByte() }
@@ -800,7 +821,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     DatagramSocket().apply { this.broadcast = true }
                 } catch (fallback: Exception) {
                     IsoLog.w("wol: no socket -> ${fallback.message}")
-                    return@withContext false
+                    return@withContext WolWakeResult(false, false)
                 }
             }
             socket.use { sock ->
@@ -821,11 +842,39 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                     if (round < 2) Thread.sleep(50)
                 }
             }
-            if (sent) {
+            // Remote wake (FRP UDP forward or IPv6 direct) goes out
+            // on an unbound socket so routing picks the right
+            // interface/family; a DNS or send failure here never
+            // affects the LAN broadcast above.
+            var remoteSent = false
+            var remoteError = ""
+            val remote = remoteAddress.trim().removeSurrounding("[", "]")
+            if (remote.isNotEmpty()) {
+                try {
+                    val target = InetAddress.getByName(remote)
+                    DatagramSocket().use { remoteSocket ->
+                        repeat(3) { round ->
+                            remoteSocket.send(
+                                DatagramPacket(
+                                    packet, packet.size,
+                                    target, remotePort.coerceIn(1, 65535)
+                                )
+                            )
+                            if (round < 2) Thread.sleep(50)
+                        }
+                    }
+                    remoteSent = true
+                    IsoLog.i("wol: remote magic packet for $normalized via $remote")
+                } catch (e: Exception) {
+                    remoteError = e.message ?: e.javaClass.simpleName
+                    IsoLog.w("wol: remote send to $remote failed -> $remoteError")
+                }
+            }
+            if (sent || remoteSent) {
                 saveWolMac(normalized)
                 IsoLog.i("wol: magic packet for $normalized via $destinations")
             }
-            sent
+            WolWakeResult(sent, remoteSent, remoteError)
         }
 
     /** Directed broadcast of an IPv4 address/prefix, e.g. 192.168.1.255. */

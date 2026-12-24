@@ -99,18 +99,25 @@ fun WolScreen(rootManager: RootManager) {
         busyMac = computer.mac
         status = ""
         scope.launch {
-            val ok = try {
+            val result = try {
                 server.wakeOnLan(
                     computer.mac,
                     broadcast = computer.broadcast,
-                    port = computer.port
+                    port = computer.port,
+                    remoteAddress = computer.remoteAddress,
+                    remotePort = computer.remotePort
                 )
             } catch (e: Exception) {
-                false
+                PxeServer.WolWakeResult(false, false)
             }
+            val ok = result.lanSent || result.remoteSent
             busyMac = null
             val label = computer.name.ifBlank { computer.mac }
-            status = if (ok) tr("Wake packet sent") + " · " + label
+            status = if (ok) tr("Wake packet sent") + " · " + label +
+                (if (computer.remoteAddress.isNotBlank() && !result.remoteSent) {
+                    " · " + tr("remote wake failed") +
+                        (if (result.remoteError.isNotBlank()) ": " + result.remoteError else "")
+                } else if (result.remoteSent) " · " + tr("remote sent") else "")
             else tr("Wake failed") + " · " + label
             if (ok) {
                 // A waking PC needs a while to get an address; probe
@@ -149,6 +156,8 @@ fun WolScreen(rootManager: RootManager) {
         var mac by remember(draft) { mutableStateOf(draft.mac) }
         var broadcast by remember(draft) { mutableStateOf(draft.broadcast) }
         var port by remember(draft) { mutableStateOf(draft.port.toString()) }
+        var remoteAddress by remember(draft) { mutableStateOf(draft.remoteAddress) }
+        var remotePort by remember(draft) { mutableStateOf(draft.remotePort.toString()) }
         var error by remember(draft) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { editor = null },
@@ -201,6 +210,37 @@ fun WolScreen(rootManager: RootManager) {
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    Text(
+                        tr("Remote wake (optional)"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = remoteAddress,
+                            onValueChange = { remoteAddress = it },
+                            label = { Text(tr("Domain / IPv4 / IPv6"), style = MaterialTheme.typography.labelSmall) },
+                            placeholder = { Text("frp.example.com", style = MaterialTheme.typography.labelSmall) },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1.6f)
+                        )
+                        OutlinedTextField(
+                            value = remotePort,
+                            onValueChange = { remotePort = it.filter { c -> c.isDigit() }.take(5) },
+                            label = { Text(tr("Remote port"), style = MaterialTheme.typography.labelSmall) },
+                            placeholder = { Text("9", style = MaterialTheme.typography.labelSmall) },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text(
+                        tr("FRP: forward UDP to the LAN broadcast 255.255.255.255:9 (or the subnet broadcast). IPv6: the router must allow UDP through and the adapter must support wake."),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     if (error.isNotEmpty()) {
                         Text(
                             error,
@@ -216,7 +256,9 @@ fun WolScreen(rootManager: RootManager) {
                         name = name.trim(),
                         mac = mac,
                         broadcast = broadcast.trim(),
-                        port = port.toIntOrNull()?.coerceIn(1, 65535) ?: 9
+                        port = port.toIntOrNull()?.coerceIn(1, 65535) ?: 9,
+                        remoteAddress = remoteAddress.trim(),
+                        remotePort = remotePort.toIntOrNull()?.coerceIn(1, 65535) ?: 9
                     )
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
@@ -234,7 +276,7 @@ fun WolScreen(rootManager: RootManager) {
                             status = tr("Computer saved")
                             refresh()
                         } else {
-                            error = tr("Invalid MAC or broadcast address")
+                            error = tr("Invalid MAC, broadcast or remote address")
                         }
                     }
                 }) { Text(tr("Save")) }
@@ -319,6 +361,10 @@ fun WolScreen(rootManager: RootManager) {
                                 " · " + computer.broadcast + ":" + computer.port
                             } else if (computer.port != 9) {
                                 " · " + tr("port") + " " + computer.port
+                            } else "") +
+                            (if (computer.remoteAddress.isNotBlank()) {
+                                " · " + tr("remote") + " " + computer.remoteAddress +
+                                    ":" + computer.remotePort
                             } else ""),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

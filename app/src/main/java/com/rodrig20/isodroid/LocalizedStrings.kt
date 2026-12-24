@@ -254,7 +254,15 @@ private val ZH = mapOf(
     "online" to "在线",
     "port" to "端口",
     "Waking..." to "唤醒中…",
-    "tap + to save" to "点 + 保存"
+    "tap + to save" to "点 + 保存",
+    "Remote wake (optional)" to "广域网唤醒（可选）",
+    "Domain / IPv4 / IPv6" to "域名 / IPv4 / IPv6",
+    "Remote port" to "远程端口",
+    "FRP: forward UDP to the LAN broadcast 255.255.255.255:9 (or the subnet broadcast). IPv6: the router must allow UDP through and the adapter must support wake." to "FRP：UDP 转发到局域网广播 255.255.255.255:9（或网段广播）。IPv6：路由器需放行 UDP，网卡需支持唤醒。",
+    "Invalid MAC, broadcast or remote address" to "MAC、广播或远程地址无效",
+    "remote wake failed" to "远程唤醒失败",
+    "remote sent" to "远程已发送",
+    "remote" to "远程"
 )
 
 /** Translate a UI label when the device language is Chinese. */
