@@ -791,13 +791,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             val socket = try {
                 DatagramSocket(null).apply {
                     reuseAddress = true
-                    setBroadcast(true)
+                    broadcast = true
                     if (iface != null) bind(InetSocketAddress(iface.ip, 0))
                 }
             } catch (e: Exception) {
                 IsoLog.w("wol: cannot bind to ${iface?.ip} -> ${e.message}")
                 try {
-                    DatagramSocket().apply { setBroadcast(true) }
+                    DatagramSocket().apply { broadcast = true }
                 } catch (fallback: Exception) {
                     IsoLog.w("wol: no socket -> ${fallback.message}")
                     return@withContext false
@@ -1239,9 +1239,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     }
 
     /**
-     * The PE files of every .iso entry, keyed by the entry's index in
-     * [entries] (the same index the menu and the wimboot.map use).
-     * Entries that are not PE images are simply absent.
+     * The PE files of every .iso and .img entry, keyed by the entry's
+     * index in [entries] (the same index the menu and the wimboot.map
+     * use). Entries that are not PE images are simply absent. A .img
+     * whose boot files cannot be served as ranges (NTFS partition,
+     * fragmented boot.wim) is absent too, but the reason is logged:
+     * it still boots through its sanboot entry, just slowly.
      */
     private fun scanPeFiles(
         cfg: PxeConfig,
@@ -1249,11 +1252,30 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     ): Map<Int, Iso9660.PeFiles> {
         val found = LinkedHashMap<Int, Iso9660.PeFiles>()
         entries.forEachIndexed { index, entry ->
-            if (!entry.name.endsWith(".iso", ignoreCase = true)) return@forEachIndexed
             val file = entryFile(cfg, entry) ?: return@forEachIndexed
-            val pe = Iso9660.findPe(file) ?: return@forEachIndexed
-            IsoLog.i("pxe: ${entry.name} is a PE image, booting it with wimboot")
-            found[index] = pe
+            when {
+                entry.name.endsWith(".iso", ignoreCase = true) -> {
+                    val pe = Iso9660.findPe(file) ?: return@forEachIndexed
+                    IsoLog.i("pxe: ${entry.name} is a PE image, booting it with wimboot")
+                    found[index] = pe
+                }
+                entry.name.endsWith(".img", ignoreCase = true) -> {
+                    val result = DiskImage.findPe(file)
+                    val pe = result.pe
+                    if (pe == null) {
+                        IsoLog.i(
+                            "pxe: ${entry.name} has no wimboot fast channel " +
+                                "(${result.reason}), booting it with sanboot"
+                        )
+                        return@forEachIndexed
+                    }
+                    IsoLog.i(
+                        "pxe: ${entry.name} is a PE disk image, booting it with " +
+                            "wimboot (a compat sanboot entry stays in the menu)"
+                    )
+                    found[index] = pe
+                }
+            }
         }
         return found
     }
@@ -1359,11 +1381,24 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             }
             // bootmgr.exe/bootmgfw.efi are helpers for wimboot, not
             // boot entries.
+            val isImgPe = peFiles.containsKey(index) &&
+                entry.name.endsWith(".img", ignoreCase = true)
             if (!entry.name.equals("bootmgr.exe", ignoreCase = true) &&
                 !entry.name.equals("bootmgfw.efi", ignoreCase = true)) {
                 items.append("item ").append(value).append("        ").append(entry.name)
                 .append(marker)
                     .append(" (").append(entry.sizeLabel).append(")").append("\n")
+                // A PE disk image also gets a compat entry that boots
+                // it the old way (sanboot, whole disk over the SAN):
+                // wimboot fails on some machines, and the user must
+                // always have a way in. The label stays ASCII unless
+                // the menu is Chinese; the BIOS font has no Chinese.
+                if (isImgPe) {
+                    items.append("item ").append(value).append("_compat ")
+                        .append(entry.name)
+                        .append(if (chinese) " [兼容模式]" else " [compat]")
+                        .append(" (").append(entry.sizeLabel).append(")").append("\n")
+                }
             }
             handlers.append(":").append(value).append("\n")
             handlers.append("echo ").append(booting).append(entry.name)
@@ -1382,14 +1417,20 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 // No sleep: the WIM download gives time to read it.
                 val lun = iscsiLuns[index]
                 if (lun != null && phoneIp.isNotBlank()) {
+                    // An ISO is shared as a CD LUN, a .img as a disk
+                    // LUN (and only when its switch is on).
+                    val kindZh = if (isImgPe) "硬盘" else "光驱"
+                    val kindEn = if (isImgPe) "disk" else "CD drive"
                     if (chinese) {
-                        handlers.append("echo 本镜像已共享为 iSCSI 光驱（LUN ").append(lun)
+                        handlers.append("echo 本镜像已共享为 iSCSI ").append(kindZh)
+                            .append("（LUN ").append(lun)
                             .append("），需要时在 PE 里打开 iSCSI 发起程序快速连接 ")
                             .append(phoneIp)
                             .append("，连接目标 ").append(ISCSI_TARGET)
                             .append("。\n")
                     } else {
-                        handlers.append("echo This image is shared as an iSCSI CD drive (LUN ")
+                        handlers.append("echo This image is shared as an iSCSI ")
+                            .append(kindEn).append(" (LUN ")
                             .append(lun)
                             .append("); if needed, open the iSCSI initiator in the PE ")
                             .append("and quick connect to ")
@@ -1487,8 +1528,18 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                 handlers.append(":").append(value).append("_wimboot\n")
                 handlers.append("boot || goto ").append(fallback).append("\n")
                 handlers.append(":").append(fallback).append("\n")
+                // Any wimboot step failing lands here and boots the
+                // image the slow way instead of stopping: an ISO as
+                // a CD, a disk image in compat (sanboot) mode.
                 handlers.append("echo ").append(booting).append(entry.name)
-                    .append(if (chinese) "（光盘模式）..." else " as a CD...").append("\n")
+                    .append(
+                        when {
+                            isImgPe && chinese -> "（兼容模式）..."
+                            isImgPe -> " in compat mode..."
+                            chinese -> "（光盘模式）..."
+                            else -> " as a CD..."
+                        }
+                    ).append("\n")
             }
             // A Linux image boots its kernel and initrd directly: the
             // sanboot CD vanishes once the kernel takes over, so the
@@ -1530,8 +1581,16 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             // sanboot is a BIOS INT 13h mechanism; on UEFI it cannot
             // present an ISO as a CD, so warn instead of failing mute.
             handlers.append("iseq \${platform} efi && echo ").append(
-                if (chinese) "提示：UEFI 下光盘模式（sanboot）基本不可用，请用 wimboot/linux 条目或 BIOS/CSM 启动。"
-                else "Note: CD mode (sanboot) does not work on UEFI; use a wimboot/linux entry or BIOS/CSM."
+                when {
+                    isImgPe && chinese ->
+                        "提示：UEFI 下兼容模式（sanboot）基本不可用，请用 wimboot 条目或 BIOS/CSM 启动。"
+                    isImgPe ->
+                        "Note: compat mode (sanboot) does not work on UEFI; use the wimboot entry or BIOS/CSM."
+                    chinese ->
+                        "提示：UEFI 下光盘模式（sanboot）基本不可用，请用 wimboot/linux 条目或 BIOS/CSM 启动。"
+                    else ->
+                        "Note: CD mode (sanboot) does not work on UEFI; use a wimboot/linux entry or BIOS/CSM."
+                }
             ).append(" ||\n")
             handlers.append(sanboot).append(" \${base-url}/").append(entry.name)
                 .append(" || chain \${base-url}/").append(entry.name)
@@ -1540,6 +1599,34 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             handlers.append("echo ").append(failed).append(entry.name).append(failedTail).append("\n")
             handlers.append("sleep 5").append("\n")
             handlers.append("shell").append("\n")
+            // The compat entry of a PE disk image: straight to
+            // sanboot, no wimboot attempt. This is the way in on a
+            // machine where wimboot itself does not work. It is
+            // reached from the menu (goto file<index>_compat); the
+            // goto menu keeps a shell exit above from falling into
+            // it and booting the image unasked.
+            if (isImgPe) {
+                handlers.append("goto menu\n")
+                handlers.append(":").append(value).append("_compat\n")
+                handlers.append("echo ").append(booting).append(entry.name)
+                    .append(if (chinese) "（兼容模式）..." else " in compat mode...")
+                    .append("\n")
+                handlers.append("iseq \${platform} efi && echo ").append(
+                    if (chinese) {
+                        "提示：UEFI 下兼容模式（sanboot）基本不可用，请用 wimboot 条目或 BIOS/CSM 启动。"
+                    } else {
+                        "Note: compat mode (sanboot) does not work on UEFI; use the wimboot entry or BIOS/CSM."
+                    }
+                ).append(" ||\n")
+                handlers.append("sanboot --drive 0x80 \${base-url}/").append(entry.name)
+                    .append(" || chain \${base-url}/").append(entry.name)
+                    .append(" || goto ").append(value).append("_compat_failed").append("\n")
+                handlers.append(":").append(value).append("_compat_failed").append("\n")
+                handlers.append("echo ").append(failed).append(entry.name)
+                    .append(failedTail).append("\n")
+                handlers.append("sleep 5").append("\n")
+                handlers.append("shell").append("\n")
+            }
         }
         if (raw.contains(PxeConfig.AUTO_FILES_MARKER)) {
             return raw
