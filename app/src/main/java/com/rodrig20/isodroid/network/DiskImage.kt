@@ -100,6 +100,7 @@ object DiskImage {
                     .filter { (path, fatFile) ->
                         path.endsWith(".WIM") &&
                             path.substringAfterLast('/') != "INSTALL.WIM" &&
+                            !Iso9660.isLegacyPeWim(path) &&
                             fatFile.size > MIN_BOOT_WIM
                     }
                     .map { it.key }
@@ -140,6 +141,14 @@ object DiskImage {
                 }
                 val pes = ArrayList<Iso9660.PeFiles>()
                 val skipped = ArrayList<String>()
+                files.keys
+                    .filter { it.endsWith(".WIM") && Iso9660.isLegacyPeWim(it) }
+                    .forEach {
+                        skipped.add(
+                            "skipping ${it.substringAfterLast('/')}, " +
+                                "pre-Vista PE cannot wimboot (no winload.exe)"
+                        )
+                    }
                 for (wimPath in candidates) {
                     val bootWim = extentOf(wimPath)
                     if (bootWim == null) {

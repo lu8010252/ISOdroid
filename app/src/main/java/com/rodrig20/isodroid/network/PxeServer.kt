@@ -1291,6 +1291,12 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             when {
                 entry.name.endsWith(".iso", ignoreCase = true) -> {
                     val pes = Iso9660.findPeList(file)
+                    Iso9660.legacyWimNames(file).forEach { legacy ->
+                        IsoLog.i(
+                            "pxe: ${entry.name}: skipping $legacy, " +
+                                "pre-Vista PE cannot wimboot (no winload.exe)"
+                        )
+                    }
                     if (pes.isEmpty()) return@forEachIndexed
                     IsoLog.i(
                         "pxe: ${entry.name} is a PE image, booting it with wimboot" +

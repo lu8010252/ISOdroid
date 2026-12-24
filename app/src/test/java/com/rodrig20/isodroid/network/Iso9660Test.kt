@@ -259,7 +259,7 @@ class Iso9660Test {
 
 
     /**
-     * A FirPE-shaped ISO: BOOT/11PEX64.WIM and BOOT/03PE.WIM sharing
+     * A FirPE-shaped ISO: BOOT/11PEX64.WIM and BOOT/10PEX64.WIM sharing
      * BOOT/BCD and BOOT/BOOT.SDI, plus a larger INSTALL.WIM that is
      * not a boot image. Layout: sector 16 PVD, 17 root, 18 BOOT.
      */
@@ -291,7 +291,7 @@ class Iso9660Test {
                     record(60, 3L * 1024 * 1024, false, "BOOT.SDI;1".toByteArray()),
                     record(100, 20L * 1024 * 1024, false, "11PEX64.WIM;1".toByteArray()),
                     record(
-                        200, 12L * 1024 * 1024, false, "03PE.WIM;1".toByteArray(),
+                        200, 12L * 1024 * 1024, false, "10PEX64.WIM;1".toByteArray(),
                         multiExtent03
                     ),
                     record(300, 30L * 1024 * 1024, false, "INSTALL.WIM;1".toByteArray())
@@ -305,8 +305,8 @@ class Iso9660Test {
     fun findPeList_dualWimImageGetsEntryPerWim() {
         val pes = Iso9660.findPeList(dualWimIso())
         // Largest first, install.wim excluded despite being biggest.
-        assertEquals(listOf("11pex64.wim", "03pe.wim"), pes.map { it.wimName })
-        assertEquals(listOf("BOOT/11PEX64.WIM", "BOOT/03PE.WIM"), pes.map { it.wimPath })
+        assertEquals(listOf("11pex64.wim", "10pex64.wim"), pes.map { it.wimName })
+        assertEquals(listOf("BOOT/11PEX64.WIM", "BOOT/10PEX64.WIM"), pes.map { it.wimPath })
         assertEquals(100L * sector, pes[0].bootWim.offset)
         assertEquals(200L * sector, pes[1].bootWim.offset)
         // Both entries share the one BCD and boot.sdi.
@@ -490,5 +490,16 @@ class Iso9660Test {
     @Test
     fun findPe_udfSplitWimFallsBack() {
         assertNull(Iso9660.findPe(udfPeIso(kernelWimExtents = 2)))
+    }
+
+    @Test
+    fun legacyPeWimNames() {
+        assertEquals(true, Iso9660.isLegacyPeWim("BOOT/03PE.WIM"))
+        assertEquals(true, Iso9660.isLegacyPeWim("xppe.wim"))
+        assertEquals(true, Iso9660.isLegacyPeWim("WINPE2003.WIM"))
+        assertEquals(false, Iso9660.isLegacyPeWim("BOOT/11PEX64.WIM"))
+        assertEquals(false, Iso9660.isLegacyPeWim("sources/boot.wim"))
+        assertEquals(false, Iso9660.isLegacyPeWim("kernel.wim"))
+        assertEquals(false, Iso9660.isLegacyPeWim("10PEX64.WIM"))
     }
 }

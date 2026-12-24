@@ -77,6 +77,26 @@ object Iso9660 {
     fun findPe(file: File): PeFiles? = findPeList(file).firstOrNull()
 
     /**
+     * Pre-Vista PE (Win2003/XP kernel) cannot wimboot: it has no
+     * winload.exe, bootmgr fails with 0xc000000f (FirPE 03PE on real
+     * hardware). Such WIMs get no menu entry at all. Matched on the
+     * file name only, so boot.wim / 11PEX64 / kernel.wim are safe.
+     */
+    fun isLegacyPeWim(name: String): Boolean {
+        val n = name.substringAfterLast('/').uppercase()
+        return listOf(
+            "03PE", "XPPE", "WINPE2003", "03WINPE", "2003PE", "PE2003",
+            "WIN2003"
+        ).any { it in n }
+    }
+
+    /** Legacy PE WIM names in the ISO, for the skip log line. */
+    fun legacyWimNames(file: File): List<String> =
+        scan(file).keys
+            .filter { it.endsWith(".WIM") && isLegacyPeWim(it) }
+            .map { it.substringAfterLast('/') }
+
+    /**
      * Every PE boot WIM of the ISO, one [PeFiles] per WIM, so an
      * image carrying several PEs (FirPE: BOOT/11PEX64.WIM plus
      * BOOT/03PE.WIM, sharing one BCD and boot.sdi) gets one wimboot
@@ -103,6 +123,7 @@ object Iso9660 {
             .filter { (path, extent) ->
                 path.endsWith(".WIM") &&
                     path.substringAfterLast('/') != "INSTALL.WIM" &&
+                    !isLegacyPeWim(path) &&
                     extent.length > MIN_BOOT_WIM &&
                     path !in multiExtent
             }
