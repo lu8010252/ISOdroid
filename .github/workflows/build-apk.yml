@@ -73,7 +73,7 @@ jobs:
           APK="app/build/outputs/apk/release/app-release.apk"
           OUT="ISOdroid-cn-ipxe.apk"
           SHORT_SHA="$(git rev-parse --short HEAD)"
-          APP_VERSION="$(cut -d= -f2 gradle.properties | tr -d ' ')"
+          APP_VERSION="$(grep '^appVersion=' gradle.properties | cut -d= -f2 | tr -d ' ')"
           VERSION_NAME="${APP_VERSION}-${SHORT_SHA}"
           NOTES="自动构建 #${{ github.run_number }}：release 构建（无 .debug 包名）。versionCode=${{ github.run_number }}，versionName=${VERSION_NAME}，提交=${SHORT_SHA}。"
 
