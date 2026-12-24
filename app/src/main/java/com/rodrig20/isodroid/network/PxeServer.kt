@@ -1222,8 +1222,10 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     /**
      * Rewrites each WIM entry's BCD when a ramdisk path lies outside
-     * wimboot's virtual directories or points at another WIM of the
-     * same image, writing the patched copy into [www] as
+     * wimboot's virtual directories, points at another WIM of the
+     * same image, or the BCD default is not a PE entry (FirPE
+     * defaults to \grldr, which is not injected), writing the
+     * patched copy into [www] as
      * <peDir>-bcd. The patch is per WIM entry: only boot.wim and this
      * entry's own WIM name are kept, so every .wim path in the BCD
      * ends up loading this entry's WIM whichever BCD menu item is

@@ -1,26 +1,38 @@
 package com.rodrig20.isodroid.network
 
 /**
- * Rewrites non-standard ramdisk paths inside a BCD store so wimboot
- * can serve them.
+ * Rewrites a BCD store so wimboot can boot the picked PE entry.
  *
- * wimboot exposes the injected files only in a fixed set of virtual
- * directories (\, \Boot, \Sources, \EFI, \EFI\Boot, \EFI\Microsoft,
- * \EFI\Microsoft\Boot, \Boot\Fonts, \Boot\Resources). A custom PE
- * whose BCD points at e.g. \HotPE\kernel.wim therefore fails in
- * bootmgr with 0xc000000f, because that directory does not exist in
- * the virtual filesystem.
+ * Two fixes, both in place (no length fields change, and the hive
+ * header checksum covers only the first 508 bytes, never the data
+ * cells patched here; wimboot itself patches ".exe" to ".efi" in
+ * the BCD the same way):
  *
- * The BCD is a registry hive; the ramdisk device element embeds the
- * path as a NUL-terminated UTF-16LE string. Rewriting that string in
- * place is safe when the replacement is no longer than the original:
- * no length field changes, and the hive header checksum covers only
- * the first 508 bytes, never the data cells holding the path (wimboot
- * itself patches ".exe" to ".efi" in the BCD the same way). An
- * equal-length standard path is preferred; a shorter one is written
- * with its NUL terminator and the rest zeroed, which string parsers
- * stop at. Paths already standard are left untouched, so images that
- * boot today keep their original BCD byte for byte.
+ * 1. Ramdisk paths. wimboot exposes the injected files only in a
+ *    fixed set of virtual directories (\, \Boot, \Sources, \EFI,
+ *    \EFI\Boot, \EFI\Microsoft, \EFI\Microsoft\Boot, \Boot\Fonts,
+ *    \Boot\Resources). A custom PE whose BCD points at e.g.
+ *    \HotPE\kernel.wim therefore fails in bootmgr with 0xc000000f,
+ *    because that directory does not exist in the virtual
+ *    filesystem. The path is a NUL-terminated UTF-16LE string
+ *    inside the ramdisk device element; an equal-length standard
+ *    path is preferred, a shorter one is written with its NUL
+ *    terminator and the rest zeroed, which string parsers stop at.
+ *
+ * 2. Default entry. Some images (FirPE) make the BCD default a
+ *    GRUB4DOS entry (\grldr) that chain-loads the PE menu. Only
+ *    the WIM/BCD/boot.sdi/bootmgr are injected, so bootmgr fails
+ *    loading \grldr with 0xc000000f. When the {bootmgr} default
+ *    element (0x23000003) does not point at a ramdisk PE entry,
+ *    it is retargeted (same 16 GUID bytes) to the entry whose
+ *    device element references this menu entry's WIM, and the
+ *    timeout element (0x25000004) is zeroed so bootmgr loads it
+ *    directly instead of showing a menu whose other entries
+ *    cannot load. Injecting grldr instead would chain into its
+ *    own menu files, which are not injected either.
+ *
+ * Images whose paths are standard and whose default already is a
+ * PE entry keep their original BCD byte for byte.
  */
 object BcdPatch {
 
@@ -34,15 +46,19 @@ object BcdPatch {
     /** The hive header (with its checksum) is never patched. */
     private const val HEADER_BYTES = 512
 
-    /** A patched copy plus the paths that were rewritten. */
+    /** First hbin starts here; cell offsets are relative to it. */
+    private const val HBIN_BASE = 0x1000
+
+    /** {bootmgr} object GUID, lowercased. */
+    private const val BOOTMGR_GUID = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}"
+
+    /** A patched copy plus the changes that were made. */
     data class Result(val bytes: ByteArray, val changes: List<String>)
 
     /**
-     * Returns a patched copy of [bcd] when it contains a .wim/.sdi
-     * path outside the virtual directories, or null when every such
-     * path is already standard (or cannot be shortened into one).
-     * [wimNames] are the virtual file names this entry's WIM is
-     * injected under (boot.wim plus the original name, e.g.
+     * Returns a patched copy of [bcd], or null when nothing needs
+     * changing. [wimNames] are the virtual file names this entry's
+     * WIM is injected under (boot.wim plus the original name, e.g.
      * kernel.wim). A .wim path naming any other file is rewritten
      * onto one of these names too: in a multi-WIM image the BCD
      * default may point at a different WIM than the menu entry the
@@ -65,6 +81,9 @@ object BcdPatch {
             writeUtf16(out, at, replacement, text.length)
             changes.add("$text -> $replacement")
         }
+        // After the path rewrites, so PE entries are recognised by
+        // the WIM names they will actually load.
+        retargetDefault(out, wimNames)?.let { changes.add(it) }
         return if (changes.isEmpty()) null else Result(out, changes)
     }
 
@@ -98,14 +117,19 @@ object BcdPatch {
      * Every printable ASCII UTF-16LE string in [bytes] as byte offset
      * to text. Strings inside the hive header are skipped.
      */
-    private fun utf16Strings(bytes: ByteArray): List<Pair<Int, String>> {
+    private fun utf16Strings(bytes: ByteArray): List<Pair<Int, String>> =
+        utf16Strings(bytes, HEADER_BYTES, bytes.size)
+
+    private fun utf16Strings(
+        bytes: ByteArray, from: Int, until: Int
+    ): List<Pair<Int, String>> {
         val found = mutableListOf<Pair<Int, String>>()
-        var i = HEADER_BYTES
-        while (i + 1 < bytes.size) {
+        var i = from
+        while (i + 1 < until) {
             if (bytes[i + 1].toInt() == 0 && bytes[i].toInt() in 0x20..0x7e) {
                 val start = i
                 val sb = StringBuilder()
-                while (i + 1 < bytes.size &&
+                while (i + 1 < until &&
                     bytes[i + 1].toInt() == 0 &&
                     bytes[i].toInt() in 0x20..0x7e
                 ) {
@@ -118,5 +142,241 @@ object BcdPatch {
             }
         }
         return found
+    }
+
+    // ---- BCD hive: retarget the {bootmgr} default entry ----
+
+    /**
+     * If the BCD default entry is not a ramdisk PE entry loading
+     * one of [wimNames] (FirPE defaults to \grldr), rewrites the
+     * default GUID in place to the best PE entry and zeroes the
+     * boot timeout. Returns a description, or null when the
+     * default already is a PE entry or the hive cannot be parsed
+     * (the path rewrites still apply then).
+     */
+    private fun retargetDefault(bcd: ByteArray, wimNames: Set<String>): String? {
+        return try {
+            val hive = Hive(bcd)
+            val objects = hive.child(hive.root(), "Objects") ?: return null
+            var bootmgr: Int? = null
+            // GUID (lowercased) to score: an entry referencing the
+            // WIM's original name beats one rewritten to boot.wim,
+            // which is how the picked entry is told apart from the
+            // other WIMs of a multi-WIM image.
+            val peEntries = mutableMapOf<String, Int>()
+            for (obj in hive.subkeys(objects)) {
+                val guid = hive.keyName(obj).lowercase()
+                if (guid == BOOTMGR_GUID) {
+                    bootmgr = obj
+                    continue
+                }
+                val score = peScore(hive, obj, wimNames)
+                if (score > 0) peEntries[guid] = score
+            }
+            val mgr = bootmgr ?: return null
+            if (peEntries.isEmpty()) return null
+            val target = peEntries.maxByOrNull { it.value }!!.key
+            val elements = hive.child(mgr, "Elements") ?: return null
+
+            var changed: String? = null
+            val defaultEl = hive.child(elements, "23000003")
+            val defaultData = defaultEl?.let { hive.firstValue(it) }
+            if (defaultData != null && defaultData.second >= 16) {
+                val current = guidString(bcd, defaultData.first)
+                if (current in peEntries) return null
+                guidBytes(target).copyInto(bcd, defaultData.first)
+                changed = "BCD default $current -> $target"
+            } else {
+                // No default element: bootmgr falls back to the
+                // display order, so put the PE entry first there.
+                val orderEl = hive.child(elements, "24000001") ?: return null
+                val orderData = hive.firstValue(orderEl) ?: return null
+                if (orderData.second < 16) return null
+                val current = guidString(bcd, orderData.first)
+                if (current in peEntries) return null
+                guidBytes(target).copyInto(bcd, orderData.first)
+                changed = "BCD display order $current -> $target"
+            }
+            // Boot the retargeted entry directly; the menu's other
+            // entries (grldr) cannot load from the injected files.
+            val timeoutEl = hive.child(elements, "25000004")
+            val timeoutData = timeoutEl?.let { hive.firstValue(it) }
+            if (timeoutData != null && timeoutData.second >= 4) {
+                for (i in 0 until minOf(timeoutData.second, 8)) {
+                    bcd[timeoutData.first + i] = 0
+                }
+            }
+            changed
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * How well object [obj] matches this entry's WIM: 2 when an
+     * element references the WIM's original name, 1 for boot.wim,
+     * 0 when no element references a .wim in [wimNames] at all
+     * (the grldr entry, a partition entry, ...).
+     */
+    private fun peScore(hive: Hive, obj: Int, wimNames: Set<String>): Int {
+        val elements = hive.child(obj, "Elements") ?: return 0
+        var best = 0
+        for (el in hive.subkeys(elements)) {
+            for ((at, size) in hive.values(el)) {
+                for ((_, text) in utf16Strings(hive.bytes, at, at + size)) {
+                    val lower = text.lowercase()
+                    if (!lower.endsWith(".wim")) continue
+                    val name = lower.substringAfterLast('\\')
+                    if (name !in wimNames) continue
+                    best = maxOf(best, if (name == "boot.wim") 1 else 2)
+                }
+            }
+        }
+        return best
+    }
+
+    /** GUID at [at] in Windows mixed-endian layout, lowercased. */
+    private fun guidString(bytes: ByteArray, at: Int): String {
+        fun hex(from: Int, count: Int, reverse: Boolean): String {
+            val idx = if (reverse) (from + count - 1 downTo from)
+            else (from until from + count)
+            return idx.joinToString("") { "%02x".format(bytes[at + it]) }
+        }
+        return "{" + hex(0, 4, true) + "-" + hex(4, 2, true) + "-" +
+            hex(6, 2, true) + "-" + hex(8, 2, false) + "-" +
+            hex(10, 6, false) + "}"
+    }
+
+    /** Inverse of [guidString]. */
+    private fun guidBytes(guid: String): ByteArray {
+        val hex = guid.trim('{', '}').replace("-", "")
+        require(hex.length == 32)
+        val raw = ByteArray(16) {
+            hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+        }
+        // First three fields are stored little-endian.
+        return byteArrayOf(
+            raw[3], raw[2], raw[1], raw[0],
+            raw[5], raw[4], raw[7], raw[6],
+            raw[8], raw[9], raw[10], raw[11],
+            raw[12], raw[13], raw[14], raw[15]
+        )
+    }
+
+    /**
+     * Minimal read-only registry hive walker: nk keys, lf/lh/li/ri
+     * subkey lists and vk values, enough for the BCD Objects tree.
+     * Offsets are cell offsets relative to the first hbin; every
+     * read is bounds-checked and malformed hives throw, which the
+     * caller turns into "no retarget".
+     */
+    private class Hive(val bytes: ByteArray) {
+
+        init {
+            require(bytes.size > HBIN_BASE + 0x20)
+            require(String(bytes, 0, 4, Charsets.US_ASCII) == "regf")
+        }
+
+        fun root(): Int = u32(0x24)
+
+        /** File position of a cell's data (past its size word). */
+        private fun cell(offset: Int): Int {
+            val pos = HBIN_BASE + offset + 4
+            require(offset >= 0 && pos in 0..bytes.size)
+            return pos
+        }
+
+        private fun u16(at: Int): Int {
+            require(at in 0..bytes.size - 2)
+            return (bytes[at].toInt() and 0xff) or
+                ((bytes[at + 1].toInt() and 0xff) shl 8)
+        }
+
+        private fun u32(at: Int): Int {
+            require(at in 0..bytes.size - 4)
+            return (bytes[at].toInt() and 0xff) or
+                ((bytes[at + 1].toInt() and 0xff) shl 8) or
+                ((bytes[at + 2].toInt() and 0xff) shl 16) or
+                ((bytes[at + 3].toInt() and 0xff) shl 24)
+        }
+
+        private fun signature(at: Int): String {
+            require(at in 0..bytes.size - 2)
+            return String(bytes, at, 2, Charsets.US_ASCII)
+        }
+
+        fun keyName(offset: Int): String {
+            val pos = cell(offset)
+            require(signature(pos) == "nk")
+            val flags = u16(pos + 2)
+            val nameLen = u16(pos + 0x48)
+            require(pos + 0x4c + nameLen <= bytes.size)
+            return if (flags and 0x20 != 0) {
+                String(bytes, pos + 0x4c, nameLen, Charsets.US_ASCII)
+            } else {
+                String(bytes, pos + 0x4c, nameLen, Charsets.UTF_16LE)
+            }
+        }
+
+        fun subkeys(offset: Int): List<Int> {
+            val pos = cell(offset)
+            require(signature(pos) == "nk")
+            val count = u32(pos + 0x14)
+            val listOffset = u32(pos + 0x1c)
+            if (count == 0 || listOffset == -1) return emptyList()
+            return subkeyList(listOffset, 0)
+        }
+
+        private fun subkeyList(offset: Int, depth: Int): List<Int> {
+            require(depth < 4)
+            val pos = cell(offset)
+            val count = u16(pos + 2)
+            val out = mutableListOf<Int>()
+            when (signature(pos)) {
+                "lf", "lh" -> for (i in 0 until count) {
+                    out.add(u32(pos + 4 + i * 8))
+                }
+                "li" -> for (i in 0 until count) {
+                    out.add(u32(pos + 4 + i * 4))
+                }
+                "ri" -> for (i in 0 until count) {
+                    out.addAll(subkeyList(u32(pos + 4 + i * 4), depth + 1))
+                }
+                else -> throw IllegalArgumentException("bad subkey list")
+            }
+            return out
+        }
+
+        fun child(offset: Int, name: String): Int? =
+            subkeys(offset).firstOrNull {
+                keyName(it).equals(name, ignoreCase = true)
+            }
+
+        /** Value data as (file position, size) pairs. */
+        fun values(offset: Int): List<Pair<Int, Int>> {
+            val pos = cell(offset)
+            require(signature(pos) == "nk")
+            val count = u32(pos + 0x24)
+            val listOffset = u32(pos + 0x28)
+            if (count == 0 || listOffset == -1) return emptyList()
+            val listPos = cell(listOffset)
+            val out = mutableListOf<Pair<Int, Int>>()
+            for (i in 0 until count) {
+                val vkPos = cell(u32(listPos + i * 4))
+                require(signature(vkPos) == "vk")
+                val rawSize = u32(vkPos + 4)
+                val size = rawSize and 0x7fffffff
+                // High bit: data of at most 4 bytes sits inline in
+                // the offset field itself.
+                val dataPos = if (rawSize < 0) vkPos + 8
+                else cell(u32(vkPos + 8))
+                require(dataPos in 0..bytes.size && size <= bytes.size - dataPos)
+                out.add(dataPos to size)
+            }
+            return out
+        }
+
+        fun firstValue(offset: Int): Pair<Int, Int>? =
+            values(offset).firstOrNull()
     }
 }
