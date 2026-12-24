@@ -91,11 +91,10 @@ fun PxeScreen(rootManager: RootManager) {
     var running by remember { mutableStateOf(false) }
     var iscsiRunning by remember { mutableStateOf(false) }
     var iscsiBusy by remember { mutableStateOf(false) }
-    // Per-file iSCSI switches, SMB-style, for standalone sharing:
-    // only switched-on ISO/img files are shared without PXE,
-    // default off, persisted by the data layer. While PXE runs
-    // every ISO is auto-shared and its switch locks on; writable
-    // .img disks keep following their switch in both modes.
+    // Per-file iSCSI switches, SMB-style: only switched-on
+    // ISO/img files are shared, default off, persisted by the
+    // data layer. The same selection governs PXE and standalone
+    // sharing; starting PXE shares nothing by itself.
     var iscsiShared by remember { mutableStateOf(server.iscsiSharedNames()) }
     var status by remember { mutableStateOf("") }
     var ifaceMenu by remember { mutableStateOf(false) }
@@ -429,9 +428,7 @@ fun PxeScreen(rootManager: RootManager) {
                         Text(
                             "${tr(if (f.builtIn) "Built-in" else "Custom")} · ${f.sizeLabel}" +
                                 when (kind) {
-                                    "cd" -> " · iSCSI " + tr("CD drive · read-only") +
-                                        if (running) " · " + tr("auto-shared with PXE")
-                                        else ""
+                                    "cd" -> " · iSCSI " + tr("CD drive · read-only")
                                     "disk" -> " · iSCSI " + tr("Disk · writable!")
                                     else -> ""
                                 },
@@ -445,17 +442,14 @@ fun PxeScreen(rootManager: RootManager) {
                         )
                     }
                     // Per-file iSCSI switch, like the SMB rows on the
-                    // main list: it decides standalone sharing. While
-                    // PXE runs every ISO is auto-shared, so an ISO
-                    // switch locks on (its stored state is untouched
-                    // and applies again once PXE stops); a writable
-                    // .img switch stays adjustable in both modes.
+                    // main list: it alone decides sharing, in PXE and
+                    // standalone mode alike, and stays adjustable
+                    // while PXE runs (toggleIscsiShare hot-refreshes
+                    // the running target's map).
                     if (!f.builtIn && server.iscsiKind(f.name) != null) {
-                        val autoWithPxe = running &&
-                            server.iscsiKind(f.name) == "cd"
                         Switch(
-                            checked = autoWithPxe || f.name in iscsiShared,
-                            enabled = !iscsiBusy && !autoWithPxe,
+                            checked = f.name in iscsiShared,
+                            enabled = !iscsiBusy,
                             onCheckedChange = { on -> toggleIscsiShare(f.name, on) }
                         )
                     }
@@ -485,20 +479,15 @@ fun PxeScreen(rootManager: RootManager) {
             }
         }
 
-        // Standalone iSCSI sharing, like SMB: the switched-on files
-        // as CD drives / writable disks without starting PXE. The
-        // master switch runs the standalone service, the per-file
-        // switches in the boot file list decide what it shares.
-        // While PXE runs it serves the same target itself and
-        // auto-shares every ISO, so the master switch locks on and
-        // the subtitle counts the PXE auto list instead.
+        // iSCSI sharing, like SMB: the switched-on files as CD
+        // drives / writable disks. The master switch runs the
+        // standalone service, the per-file switches in the boot
+        // file list decide what is shared. While PXE runs it
+        // serves the same target itself with the same selection,
+        // so the master switch locks on.
         // Selected files that still exist (a stale name in the
         // preferences must not inflate the count or enable start).
         val iscsiSelectedCount = files.count { it.name in iscsiShared }
-        val iscsiPxeCount = files.count {
-            server.iscsiKind(it.name) == "cd" ||
-                (server.iscsiKind(it.name) == "disk" && it.name in iscsiShared)
-        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(tr("iSCSI sharing"), style = MaterialTheme.typography.labelMedium)
@@ -506,14 +495,14 @@ fun PxeScreen(rootManager: RootManager) {
                     text = when {
                         running -> tr("Running with PXE") + " · " +
                             server.localAddress(currentConfig()) + " · " +
-                            iscsiPxeCount + " " + tr("auto-shared")
+                            iscsiSelectedCount + " " + tr("shared")
                         iscsiSelectedCount == 0 ->
                             tr("No file selected for iSCSI") + " · " +
                                 tr("Turn on iSCSI for a boot file above")
                         iscsiRunning -> server.localAddress(currentConfig()) +
                             " · " + PxeServer.ISCSI_TARGET + " · " +
-                            iscsiSelectedCount.toString() + " " + tr("shared")
-                        else -> iscsiSelectedCount.toString() + " " + tr("selected for iSCSI") +
+                            iscsiSelectedCount + " " + tr("shared")
+                        else -> iscsiSelectedCount + " " + tr("selected for iSCSI") +
                             " · " + tr("Share ISOs as CD drives, no PXE needed")
                     },
                     style = MaterialTheme.typography.labelSmall,

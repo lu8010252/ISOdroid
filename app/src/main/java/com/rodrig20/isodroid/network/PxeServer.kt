@@ -239,16 +239,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     suspend fun start(cfg: PxeConfig): String = withContext(Dispatchers.IO) {
         // PXE serves iSCSI itself; a standalone instance would fight
         // it for port 3260, so it is stopped first and the PXE one
-        // takes over the same target. The LUN list changes with the
-        // mode: standalone shares only the switched-on files, PXE
-        // auto-shares every ISO (see pxeIscsiShareNames), so a
-        // computer connected to the standalone target must reconnect.
+        // takes over the same target with the same per-file
+        // selection. A computer connected to the standalone target
+        // still has to reconnect to the new instance.
         if (iscsiIsRunning()) {
             IsoLog.i(
-                "pxe start: stopping standalone iSCSI, PXE takes over; " +
-                    "iscsi.map switches from the per-file selection " +
-                    iscsiShareNames(cfg) + " to the PXE auto list " +
-                    pxeIscsiShareNames(cfg)
+                "pxe start: stopping standalone iSCSI, PXE takes over " +
+                    "the same per-file selection " + iscsiShareNames(cfg)
             )
             stopIscsi()
         }
@@ -895,18 +892,17 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
     }
 
 
-    // ---- iSCSI sharing: PXE auto, standalone per-file ----
+    // ---- iSCSI sharing: per-file switches in both modes ----
 
     /**
      * Names of the boot files the user switched on for iSCSI sharing,
-     * persisted across restarts. The switches govern standalone
-     * sharing (no PXE), SMB-style: nothing is shared until its
-     * switch is turned on, default off, so what the LAN can mount
-     * is exactly what the switches show. While PXE runs the
-     * switches do not gate ISOs at all: every ISO is auto-shared so
-     * whichever PE is booted has its external tools (see
-     * pxeIscsiShareNames). Only writable .img disks keep needing
-     * their switch in both modes.
+     * persisted across restarts. The switches govern sharing in
+     * both modes (PXE running and standalone), SMB-style: nothing
+     * is shared until its switch is turned on, default off, so
+     * what the LAN can mount is exactly what the switches show.
+     * Starting PXE shares nothing by itself; the PEs in use carry
+     * their tools built in, so no ISO needs mounting from inside
+     * the PE unless the user switches it on.
      */
     fun iscsiSharedNames(): Set<String> =
         appContext.getSharedPreferences(ISCSI_PREFS, Context.MODE_PRIVATE)
@@ -934,7 +930,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         iscsiShareNames(cfg).filter { iscsiKind(it) == "cd" }
 
     /**
-     * Standalone mode: every switched-on file shared as an iSCSI
+     * Every switched-on file shared as an iSCSI
      * LUN, in LUN order: the ISOs first (read-only CD LUNs, menu
      * order), then the .img files (writable disk LUNs, menu
      * order). Keeping the ISOs in front preserves their LUN
@@ -949,27 +945,6 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             entries.filter { iscsiKind(it.name) == "disk" }.map { it.name }
     }
 
-    /**
-     * PXE mode: the files shared as iSCSI LUNs while PXE runs, in
-     * LUN order. Every ISO is auto-shared regardless of its
-     * per-file switch, so whichever PE the user boots, its ISO is
-     * already a CD LUN the user can quick-connect to from inside
-     * the PE without pre-selecting anything.
-     * Writable .img disks are the exception: they are only shared
-     * when switched on, in PXE mode too, because auto-exposing a
-     * writable disk to the whole LAN (any machine could claim and
-     * format it) needs the user's explicit per-file consent, and
-     * no PE needs an .img shared to find its tools.
-     */
-    fun pxeIscsiShareNames(cfg: PxeConfig = loadConfig()): List<String> {
-        val selected = iscsiSharedNames()
-        val entries = httpEntries(cfg)
-        return entries.filter { iscsiKind(it.name) == "cd" }.map { it.name } +
-            entries.filter {
-                iscsiKind(it.name) == "disk" && it.name in selected
-            }.map { it.name }
-    }
-
     /** iscsi.map type of a boot file: "cd" for an ISO, "disk" for a writable .img. */
     fun iscsiKind(name: String): String? = when {
         name.endsWith(".iso", ignoreCase = true) -> "cd"
@@ -979,9 +954,8 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     /**
      * Pushes the current sharing list into a running target: PXE
-     * running means the menu and map are rebuilt from the PXE auto
-     * list (refreshMenu; a switch change then only matters for
-     * writable .img disks), standalone iSCSI running means its www
+     * running means the menu and map are rebuilt from the per-file
+     * selection (refreshMenu), standalone iSCSI running means its www
      * folder gets the new per-file selection as map and links. The
      * daemon re-reads iscsi.map at every login, so no restart is
      * needed; a computer already connected keeps its session and
@@ -1193,19 +1167,15 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
             mapTmp.copyTo(File(www, "wimboot.map"), overwrite = true)
             mapTmp.delete()
         }
-        // While PXE runs, every ISO is also an iSCSI CD-ROM,
-        // auto-shared regardless of its per-file switch (the
-        // switches only govern standalone sharing), so the user can
-        // quick-connect from inside a PE to reach the files in the
-        // ISO beyond the WIM wimboot downloaded. Writable .img
-        // disks stay switch-gated even here (see
-        // pxeIscsiShareNames). The map tells the daemon which file
+        // Only switched-on files are iSCSI LUNs while PXE runs,
+        // exactly like standalone sharing: starting PXE shares
+        // nothing by itself. The map tells the daemon which file
         // is which LUN, one line per LUN as
         // "lun<TAB>cd|disk<TAB>filename"; like wimboot.map it is
         // written even when empty so a refresh cannot leave a stale
         // ISO mounted. LUNs are dense from zero, ISOs first and
         // .img disks after them, each group in menu order, matching
-        // pxeIscsiShareNames. An older daemon ignores the third
+        // iscsiShareNames. An older daemon ignores the third
         // field and serves the type field as the filename, so this
         // map format needs the updated daemon for cd and disk LUNs
         // alike.
@@ -1214,7 +1184,7 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
         for (kind in listOf("cd", "disk")) {
             entries.forEachIndexed { index, entry ->
                 val shared = iscsiKind(entry.name) == kind &&
-                    (kind == "cd" || entry.name in iscsiSelected)
+                    entry.name in iscsiSelected
                 if (shared) {
                     iscsiLuns[index] = iscsiLuns.size
                 }
@@ -1417,12 +1387,17 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
 
     /**
      * Virtual directory serving one WIM entry of entry [index]:
-     * pe<index> for a single-WIM image (unchanged), pe<index>_<n>
-     * per WIM when the image carries several, so their boot.wim/BCD
-     * ranges never collide in wimboot.map.
+     * pe<index*100+wimIndex>, so the boot.wim/BCD ranges of several
+     * WIMs in one image never collide in wimboot.map. Digits only:
+     * the HTTP daemon recognises a virtual path as pe<digits>/<name>
+     * and answers 404 for anything else, so the earlier
+     * pe<index>_<n> form silently broke every multi-WIM image
+     * (FirPE img and ISO alike fell back to sanboot). [wimCount] is
+     * kept for the call sites' readability; the encoding needs no
+     * special case for a single WIM.
      */
     private fun peDir(index: Int, wimCount: Int, wimIndex: Int): String =
-        if (wimCount > 1) "pe${index}_$wimIndex" else "pe$index"
+        "pe${index * 100 + wimIndex}"
 
     /** Menu handler label of one WIM entry; see [peDir]. */
     private fun peHandlerValue(index: Int, wimCount: Int, wimIndex: Int): String =
@@ -1547,14 +1522,13 @@ class PxeServer(context: Context, private val rootManager: RootManager) {
                         if (pes.size > 1) " [${peWimLabel(pe, pes)}]" else ""
                     )
                     .append(if (chinese) "..." else " from the phone...").append("\n")
-                // The ISO is shared as an iSCSI CD LUN while PXE
-                // runs; echo the manual quick-connect details so the
-                // user can mount it from inside the PE when needed.
+                // Only a switched-on file is an iSCSI LUN; for those,
+                // echo the manual quick-connect details so the user
+                // can mount it from inside the PE when needed.
                 // No sleep: the WIM download gives time to read it.
                 val lun = iscsiLuns[index]
                 if (lun != null && phoneIp.isNotBlank()) {
-                    // An ISO is shared as a CD LUN, a .img as a disk
-                    // LUN (and only when its switch is on).
+                    // An ISO is shared as a CD LUN, a .img as a disk LUN.
                     val kindZh = if (isImgPe) "硬盘" else "光驱"
                     val kindEn = if (isImgPe) "disk" else "CD drive"
                     if (chinese) {

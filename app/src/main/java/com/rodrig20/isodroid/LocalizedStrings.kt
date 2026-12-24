@@ -184,8 +184,6 @@ private val ZH = mapOf(
     "Turn on iSCSI for a boot file above" to "在上方启动文件打开 iSCSI 开关",
     "selected for iSCSI" to "已选择 iSCSI 共享",
     "shared" to "已共享",
-    "auto-shared" to "已自动共享",
-    "auto-shared with PXE" to "随 PXE 自动共享",
     "iSCSI sharing updated" to "iSCSI 共享已更新",
     "Connected drives may change; reconnect if needed" to "已连接的光驱可能变化，必要时重新连接",
     "PXE stopped" to "PXE 已停止",
