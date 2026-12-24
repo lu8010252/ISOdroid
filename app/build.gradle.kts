@@ -14,9 +14,13 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = System.getenv("VERSION_NAME")
-            ?: project.findProperty("appVersion")?.toString()
-            ?: "unknown"
+        val appVersion = project.findProperty("appVersion")?.toString() ?: "1.4.18"
+        val versionTag = System.getenv("VERSION_NAME")
+        versionName = if (!versionTag.isNullOrBlank()) {
+            "$appVersion-${versionTag.take(7)}"
+        } else {
+            appVersion
+        }
         manifestPlaceholders["appLabel"] = "ISOdroid"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -33,13 +37,16 @@ android {
             keyPassword = "android"
         }
         create("release") {
-            storeFile = file("../" + System.getenv("KEYSTORE_FILE"))
-            // AGP reads the store as JKS unless the type is given, and a
-            // PKCS12 store read as JKS fails with "Tag number over 30".
-            storeType = System.getenv("KEYSTORE_TYPE")
-            storePassword = System.getenv("KEYSTORE_PASSWORD")
-            keyAlias = System.getenv("KEY_ALIAS")
-            keyPassword = System.getenv("KEY_PASSWORD")
+            val keystoreFile = System.getenv("KEYSTORE_FILE")
+            if (!keystoreFile.isNullOrBlank()) {
+                storeFile = file("../" + keystoreFile)
+                // AGP reads the store as JKS unless the type is given, and a
+                // PKCS12 store read as JKS fails with "Tag number over 30".
+                storeType = System.getenv("KEYSTORE_TYPE")
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
         }
     }
 
@@ -52,7 +59,11 @@ android {
         }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (System.getenv("KEYSTORE_FILE").isNullOrBlank()) {
+                signingConfigs.getByName("debug")
+            } else {
+                signingConfigs.getByName("release")
+            }
 
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
